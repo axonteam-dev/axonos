@@ -861,7 +861,6 @@ static int vmwgfx_pick_mode(vmwgfx_ctx_t *ctx) {
 		uint32_t w, h;
 	} modes[] = {
 		/* Landscape first: normal VM window, no portrait scrollbars (fbcon = w/8 × h/16 cells). */
-		{ 1920, 1080 },
 		{ 1280, 800 },
 		{ 1024, 768 },
 		{ 1366, 768 },
@@ -871,6 +870,7 @@ static int vmwgfx_pick_mode(vmwgfx_ctx_t *ctx) {
 		{ 1280, 1024 },
 		{ 800, 600 },
 		{ 640, 480 },
+		{ 1920, 1080 },
 		/* Optional: 90×60 text at 8×16 if you really want portrait */
 		{ 720, 960 },
 	};
@@ -931,7 +931,10 @@ static void vmwgfx_display_sync(video_device_t *dev) {
 	(void)dev;
 	unsigned long flags;
 	acquire_irqsave(&g_vmwgfx_lock, &flags);
-	if (g_vmwgfx.present && g_vmwgfx.scanout_on) {
+	/* An empty SYNC is still an expensive hypervisor exit. Callers such as
+	 * console timer ticks may sync with no new damage; don't kick the host
+	 * unless an UPDATE was actually queued. Keep failed damage for retry. */
+	if (g_vmwgfx.present && g_vmwgfx.scanout_on && g_upd_pending) {
 		(void)vmwgfx_fifo_flush_pending_update(&g_vmwgfx);
 		svga_reg_write32(&g_vmwgfx, SVGA_REG_SYNC, 1);
 		vmwgfx_io_barrier();

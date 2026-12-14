@@ -1144,22 +1144,26 @@ void user_thread_entry(void) {
 	for (;;) asm volatile("hlt");
 }
 
-int thread_fd_alloc(struct fs_file *file) {
+static int thread_fd_alloc_flags(struct fs_file *file, int cloexec) {
     if (!file) return -1;
     thread_t *cur = thread_current();
     if (!cur || cur->ring != 3)
         cur = thread_get_current_user();
     if (!cur) return -1;
+    if (fs_file_account(file) != 0) return -23; /* ENFILE */
+    unsigned long flags;
+    acquire_irqsave(&sched_lock, &flags);
     uint64_t limit = cur->process ? cur->process->rlim_nofile_cur : THREAD_MAX_FD;
     if (limit > THREAD_MAX_FD) limit = THREAD_MAX_FD;
     for (int i = 0; i < (int)limit; i++) {
         struct fs_file *existing = cur->process ?
                 cur->process->fds[i] : cur->fds[i];
         if (existing == NULL) {
-            if (fs_file_account(file) != 0) return -23; /* ENFILE */
             cur->fds[i] = file;
-            if (cur->process)
+            if (cur->process) {
                     cur->process->fds[i] = file;
+                    cur->process->fd_cloexec[i] = !!cloexec;
+            }
             /*
              * Adopt the creator's existing open-file reference. Creating a
              * descriptor is not dup(): callers pass a newly opened/allocated
@@ -1169,44 +1173,79 @@ int thread_fd_alloc(struct fs_file *file) {
             if (file->refcount <= 0)
                     file->refcount = 1;
             fs_file_fd_open(file);
+            release_irqrestore(&sched_lock, flags);
             return i;
         }
     }
+    release_irqrestore(&sched_lock, flags);
     return -24; /* EMFILE */
+}
+
+int thread_fd_alloc(struct fs_file *file) {
+    return thread_fd_alloc_flags(file, 0);
+}
+
+int thread_fd_alloc_cloexec(struct fs_file *file) {
+    return thread_fd_alloc_flags(file, 1);
 }
 
 /* Thread fd slots mirror the process table without owning references.  Clear
  * every mirror before the shared descriptor can release its file object. */
-static void thread_fd_clear_mirrors(process_t *process, int fd) {
+static void thread_fd_clear_mirrors_locked(process_t *process, int fd) {
     if (!process || fd < 0 || fd >= THREAD_MAX_FD) return;
-    unsigned long flags;
-    acquire_irqsave(&sched_lock, &flags);
     for (int i = 0; i < thread_count; ++i) {
         thread_t *t = threads[i];
         if (t && t->process == process) t->fds[fd] = NULL;
     }
-    release_irqrestore(&sched_lock, flags);
 }
 
-int thread_fd_close_for(thread_t *cur, int fd) {
+struct fs_file *thread_fd_take_ref(thread_t *cur, int fd) {
+    if (!cur || fd < 0 || fd >= THREAD_MAX_FD) return NULL;
+    unsigned long flags;
+    acquire_irqsave(&sched_lock, &flags);
+    struct fs_file *file = cur->process ? cur->process->fds[fd] : cur->fds[fd];
+    if (file) fs_file_get(file);
+    release_irqrestore(&sched_lock, flags);
+    return file;
+}
+
+static int thread_fd_close_if(thread_t *cur, int fd, int cloexec_only) {
     static int pipe_fd_trace_left = 160;
     if (!cur || fd < 0 || fd >= THREAD_MAX_FD) return -1;
+    unsigned long flags;
+    acquire_irqsave(&sched_lock, &flags);
+    if (cloexec_only && (!cur->process || !cur->process->fd_cloexec[fd])) {
+        release_irqrestore(&sched_lock, flags);
+        return -1;
+    }
     struct fs_file *f = cur->process ? cur->process->fds[fd] : cur->fds[fd];
-    if (!f) return -1;
+    if (!f) {
+        release_irqrestore(&sched_lock, flags);
+        return -1;
+    }
+    cur->fds[fd] = NULL;
+    if (cur->process) {
+        cur->process->fds[fd] = NULL;
+        cur->process->fd_cloexec[fd] = 0;
+        thread_fd_clear_mirrors_locked(cur->process, fd);
+    }
+    release_irqrestore(&sched_lock, flags);
     if (f->type == FS_TYPE_PIPE && pipe_fd_trace_left-- > 0)
         devel_printf("pipe-fd: close tid=%d fd=%d end=%c file=%p ref=%d pipe=%p\n",
                 (int)(cur->tid ? cur->tid : 1), fd,
                 fs_pipe_is_write_end(f) ? 'W' : 'R',
                 (void *)f, f->refcount, f->driver_private);
-    cur->fds[fd] = NULL;
-    if (cur->process) {
-        cur->process->fds[fd] = NULL;
-        cur->process->fd_cloexec[fd] = 0;
-        thread_fd_clear_mirrors(cur->process, fd);
-    }
     fs_file_fd_close(f);
     fs_file_free(f);
     return 0;
+}
+
+int thread_fd_close_for(thread_t *cur, int fd) {
+    return thread_fd_close_if(cur, fd, 0);
+}
+
+int thread_fd_close_cloexec_for(thread_t *cur, int fd) {
+    return thread_fd_close_if(cur, fd, 1);
 }
 
 int thread_fd_close(int fd) {
@@ -1216,43 +1255,60 @@ int thread_fd_close(int fd) {
     return thread_fd_close_for(cur, fd);
 }
 
+int thread_fd_dup_min(thread_t *cur, int oldfd, int minfd, int cloexec) {
+    if (!cur || oldfd < 0 || oldfd >= THREAD_MAX_FD ||
+        minfd < 0 || minfd >= THREAD_MAX_FD) return -1;
+    unsigned long flags;
+    acquire_irqsave(&sched_lock, &flags);
+    struct fs_file *f = cur->process ?
+        cur->process->fds[oldfd] : cur->fds[oldfd];
+    if (!f) {
+        release_irqrestore(&sched_lock, flags);
+        return -1;
+    }
+    uint64_t limit = cur->process ? cur->process->rlim_nofile_cur : THREAD_MAX_FD;
+    if (limit > THREAD_MAX_FD) limit = THREAD_MAX_FD;
+    for (int i = minfd; i < (int)limit; i++) {
+        if ((cur->process ? cur->process->fds[i] : cur->fds[i]) == NULL) {
+            cur->fds[i] = f;
+            if (cur->process) {
+                cur->process->fds[i] = f;
+                cur->process->fd_cloexec[i] = !!cloexec;
+            }
+            fs_file_get(f);
+            fs_file_fd_open(f);
+            release_irqrestore(&sched_lock, flags);
+            return i;
+        }
+    }
+    release_irqrestore(&sched_lock, flags);
+    return -24;
+}
+
 int thread_fd_dup(int oldfd) {
     thread_t *cur = thread_current();
     if (!cur || cur->ring != 3)
         cur = thread_get_current_user();
-    if (!cur || oldfd < 0 || oldfd >= THREAD_MAX_FD) return -1;
-    struct fs_file *f = cur->process ?
-        cur->process->fds[oldfd] : cur->fds[oldfd];
-    if (!f) return -1;
-    for (int i = 0; i < THREAD_MAX_FD; i++) {
-        if ((cur->process ? cur->process->fds[i] : cur->fds[i]) == NULL) {
-            cur->fds[i] = f;
-            if (cur->process)
-                cur->process->fds[i] = f;
-            if (f->refcount <= 0) f->refcount = 1;
-            else f->refcount++;
-            fs_file_fd_open(f);
-            return i;
-        }
-    }
-    return -1;
+    return thread_fd_dup_min(cur, oldfd, 0, 0);
 }
 
 int thread_fd_dup2(int oldfd, int newfd) {
-    static int pipe_dup_trace_left = 80;
     thread_t *cur = thread_current();
     if (!cur || cur->ring != 3)
         cur = thread_get_current_user();
     if (!cur || oldfd < 0 || oldfd >= THREAD_MAX_FD || newfd < 0 || newfd >= THREAD_MAX_FD) return -1;
-    if (oldfd == newfd) return newfd;
+    unsigned long flags;
+    acquire_irqsave(&sched_lock, &flags);
     struct fs_file *f = cur->process ?
         cur->process->fds[oldfd] : cur->fds[oldfd];
-    if (!f) return -1;
-    if (f->type == FS_TYPE_PIPE && pipe_dup_trace_left-- > 0)
-        devel_printf("pipe-fd: dup2 tid=%d old=%d new=%d end=%c file=%p ref=%d pipe=%p\n",
-                (int)(cur->tid ? cur->tid : 1), oldfd, newfd,
-                fs_pipe_is_write_end(f) ? 'W' : 'R',
-                (void *)f, f->refcount, f->driver_private);
+    if (!f) {
+        release_irqrestore(&sched_lock, flags);
+        return -1;
+    }
+    if (oldfd == newfd) {
+        release_irqrestore(&sched_lock, flags);
+        return newfd;
+    }
     /* process->fds is authoritative for a process. */
     struct fs_file *replaced = cur->process ?
         cur->process->fds[newfd] : cur->fds[newfd];
@@ -1261,14 +1317,14 @@ int thread_fd_dup2(int oldfd, int newfd) {
         cur->process->fds[newfd] = NULL;
         /* Linux dup2 clears close-on-exec on the new descriptor. */
         cur->process->fd_cloexec[newfd] = 0;
-        thread_fd_clear_mirrors(cur->process, newfd);
+        thread_fd_clear_mirrors_locked(cur->process, newfd);
     }
     cur->fds[newfd] = f;
     if (cur->process)
         cur->process->fds[newfd] = f;
-    if (f->refcount <= 0) f->refcount = 1;
-    else f->refcount++;
+    fs_file_get(f);
     fs_file_fd_open(f);
+    release_irqrestore(&sched_lock, flags);
     if (replaced) {
         fs_file_fd_close(replaced);
         fs_file_free(replaced);
@@ -1723,6 +1779,8 @@ void thread_unblock_fork_child(int pid) {
 /* SIGINT (Ctrl+C): terminate all threads in the foreground process group. */
 void thread_send_sigint_to_pgrp(int pgrp) {
         if (pgrp < 0) return;
+        unsigned long irqf;
+        acquire_irqsave(&sched_lock, &irqf);
         for (int i = 0; i < thread_count; ++i) {
                 thread_t *t = threads[i];
                 if (!t) continue;
@@ -1731,15 +1789,18 @@ void thread_send_sigint_to_pgrp(int pgrp) {
                         t->pending_signals |= (1ULL << (2 - 1)); /* SIGINT */
                         if (t->state == THREAD_BLOCKED || t->state == THREAD_SLEEPING) {
                                 t->sleep_until = 0;
-                                thread_note_ready(t);
+                                thread_note_ready_nolock(t);
                         }
                 }
         }
+        release_irqrestore(&sched_lock, irqf);
 }
 
 /* SIGHUP: used when activating an empty VT so init respawns getty on the visible console. */
 void thread_send_sighup_to_pgrp(int pgrp) {
         if (pgrp < 0) return;
+        unsigned long irqf;
+        acquire_irqsave(&sched_lock, &irqf);
         for (int i = 0; i < thread_count; ++i) {
                 thread_t *t = threads[i];
                 if (!t) continue;
@@ -1748,9 +1809,10 @@ void thread_send_sighup_to_pgrp(int pgrp) {
                 t->pending_signals |= (1ULL << (1 - 1)); /* SIGHUP */
                 if (t->state == THREAD_BLOCKED || t->state == THREAD_SLEEPING) {
                         t->sleep_until = 0;
-                        thread_note_ready(t);
+                        thread_note_ready_nolock(t);
                 }
         }
+        release_irqrestore(&sched_lock, irqf);
 }
 
 // get thread info by pid

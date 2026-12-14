@@ -33,7 +33,7 @@ AUTO_CONF := $(AUTOCONF_DIR)/config/auto.conf
 AUTOCONF_H := $(AUTOCONF_DIR)/generated/autoconf.h
 
 
-# y and m both mean "enabled / linked in" until real modules exist.
+# Registration modules may retain native support code in the kernel.
 config_enabled = $(filter y m,$(1))
 
 CC := gcc -m64
@@ -88,7 +88,7 @@ ASCII_PF2_SRC := $(firstword $(wildcard /usr/share/grub/ascii.pf2 /boot/grub/fon
 SYS_CA_PEM := $(BUILD_DIR)/certs/axonos-system-ca.pem
 SYS_CA_BLOB_OBJ := $(BUILD_DIR)/certs/axonos-system-ca.blob.o
 
-.PHONY: all kernel iso glibc-iso clean run run-uefi for-production config menuconfig olddefconfig oldconfig archive test test-build test-boot FORCE
+.PHONY: all kernel iso glibc-iso autofs4-module clean run run-serial run-uefi for-production config menuconfig olddefconfig oldconfig archive test test-build test-boot FORCE
 
 all: iso
 
@@ -141,6 +141,22 @@ for-production:
 	@$(MAKE) CONFIG_FILE=config.production.cfg OPTFLAGS='-O0 -g0' iso
 
 kernel: $(KERNEL_BIN)
+	@if grep -qx 'AUTOFS_FS=m' "$(AUTO_CONF)"; then \
+		$(MAKE) autofs4-module BUILD_DIR="$(BUILD_DIR)" CONFIG_FILE="$(CONFIG_FILE)"; \
+	fi
+
+autofs4-module: $(BUILD_DIR)/modules/autofs4.ko
+
+$(BUILD_DIR)/modules/autofs4.ko: tools/autofs-test/build-core-module.sh \
+        tools/autofs-test/autofs4-module.c tools/autofs-test/autofs4-module.S \
+        fs/virt/autofs.c fs/virt/autofs_proto.c fs/virt/autofs_options.c \
+        fs/virt/autofs_ioctl.c inc/autofs.h inc/autofs_proto.h inc/autofs_options.h \
+        inc/autofs_ioctl.h
+	@mkdir -p "$(dir $@)"
+	@work=$$(mktemp -d "$(dir $@)/.autofs-build.XXXXXX"); \
+	trap 'rm -rf "$$work"' EXIT; \
+	bash tools/autofs-test/build-core-module.sh "$$work/autofs4.ko" autofs4 && \
+	mv -f "$$work/autofs4.ko" "$@"
 
 $(BUILD_DIR)/%.asm.o: %.asm
 	@mkdir -p $(dir $@)
@@ -153,6 +169,13 @@ $(BUILD_DIR)/crypto/%.c.o: crypto/%.c $(AUTOCONF_H)
 	@$(CC) $(CFLAGS) -O2 -c -o $@ $<
 
 $(BUILD_DIR)/syscall/dispatch/syscall_dispatch.c.o: syscall/dispatch/syscall_dispatch.c $(AUTOCONF_H)
+	@mkdir -p $(dir $@)
+	@echo "CC [O2]		$<"
+	@$(CC) $(CFLAGS) -O2 -c -o $@ $<
+
+# Every cold executable/DSO page from the gzip initfs reaches tinfl.
+# Optimize the decoder, not context-switch/IRQ code or the audited bootstrap.
+$(BUILD_DIR)/fs/virt/zlib_inflate.c.o: fs/virt/zlib_inflate.c $(AUTOCONF_H) makefile
 	@mkdir -p $(dir $@)
 	@echo "CC [O2]		$<"
 	@$(CC) $(CFLAGS) -O2 -c -o $@ $<
@@ -300,7 +323,7 @@ $(GRUB_DIR):
 
 
 # Debian/glibc + systemd is the default image. The source initfs stays untouched.
-iso: $(KERNEL_ELF)
+iso: kernel
 	@tools/build-glibc-iso.sh $(ISO_IMAGE) $(KERNEL_ELF)
 
 glibc-iso: iso
@@ -312,6 +335,11 @@ QEMU_ACCEL ?= -enable-kvm -cpu host
 
 run: archive iso
 	@qemu-system-x86_64 -cdrom $(ISO_IMAGE) -m $(QEMU_MEMORY) -smp $(QEMU_SMP) $(QEMU_ACCEL) -serial stdio -boot d -drive file=../disk.img,format=raw -device e1000,netdev=net0 -netdev user,id=net0,hostfwd=tcp::2222-:22 -vga vmware
+
+# Output-only serial console; intentionally attach no host disks or network.
+run-serial:
+	@test -f "$(ISO_IMAGE)" || { echo "run-serial: missing $(ISO_IMAGE)" >&2; exit 1; }
+	@qemu-system-x86_64 -cdrom "$(ISO_IMAGE)" -m $(QEMU_MEMORY) -smp $(QEMU_SMP) $(QEMU_ACCEL) -boot d -display none -serial stdio -monitor none -nic none -no-reboot
 
 # UEFI (OVMF). Support Debian's ovmf and Gentoo's edk2-bin layouts.
 OVMF_CODE ?= $(firstword $(wildcard \

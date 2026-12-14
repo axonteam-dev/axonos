@@ -11,6 +11,7 @@
 
 #define PAGECACHE_BUCKETS 512
 #define PAGECACHE_MAX     32768
+#define PAGECACHE_RECLAIM_SCAN 64
 
 struct pagecache_ent {
     uint64_t backing_id;
@@ -20,12 +21,17 @@ struct pagecache_ent {
     uint64_t last_used;
     int dsm;                   
     struct pagecache_ent *next;
+    struct pagecache_ent *clock_next, *clock_prev;
+    unsigned referenced;
 };
 
 static spinlock_t g_pc_lock;
 static struct pagecache_ent *g_pc_bucket[PAGECACHE_BUCKETS];
 static int g_pc_count;
 static uint64_t g_pc_tick;
+/* Separate from hash chains: invalidation can remove any entry without
+ * leaving a dangling reclaim cursor. Protected by g_pc_lock. */
+static struct pagecache_ent *g_pc_clock;
 
 size_t pagecache_cached_pages(void)
 {
@@ -87,37 +93,60 @@ static int pc_read_exact(struct fs_file *file, void *page, size_t n, uint64_t of
     return 0;
 }
 
+static void pc_clock_add_locked(struct pagecache_ent *e)
+{
+    e->referenced = 1;
+    if (!g_pc_clock) {
+        e->clock_next = e->clock_prev = e;
+        g_pc_clock = e;
+    } else {
+        e->clock_next = g_pc_clock;
+        e->clock_prev = g_pc_clock->clock_prev;
+        e->clock_prev->clock_next = e;
+        g_pc_clock->clock_prev = e;
+    }
+}
+
+static void pc_clock_remove_locked(struct pagecache_ent *e)
+{
+    if (e->clock_next == e) {
+        g_pc_clock = NULL;
+    } else {
+        if (g_pc_clock == e) g_pc_clock = e->clock_next;
+        e->clock_prev->clock_next = e->clock_next;
+        e->clock_next->clock_prev = e->clock_prev;
+    }
+}
+
 static int pc_evict_one_locked(void)
 {
-    struct pagecache_ent *best = NULL;
-    struct pagecache_ent **best_pp = NULL;
-    uint64_t best_tick = UINT64_MAX;
-    int i;
-
-    for (i = 0; i < PAGECACHE_BUCKETS; i++) {
-        struct pagecache_ent **pp = &g_pc_bucket[i];
-        while (*pp) {
-            struct pagecache_ent *e = *pp;
-            if (e->dsm) {
-                pp = &e->next;
-                continue;
-            }
-            if (frame_refcount(e->pa) == 1u && e->last_used <= best_tick) {
-                best = e;
-                best_pp = pp;
-                best_tick = e->last_used;
-            }
-            pp = &e->next;
+    /* A large GUI can pin the whole cache through mmap. A full oldest-page
+     * search per miss then becomes quadratic, with IRQs off throughout.
+     * CLOCK gives recently used pages a second chance and bounds each
+     * insertion's reclaim work, including the all-pinned case. */
+    unsigned budget = g_pc_count < PAGECACHE_RECLAIM_SCAN
+        ? (unsigned)g_pc_count : PAGECACHE_RECLAIM_SCAN;
+    while (budget-- && g_pc_clock) {
+        struct pagecache_ent *e = g_pc_clock;
+        g_pc_clock = e->clock_next;
+        if (e->dsm) continue;
+        if (e->referenced) {
+            e->referenced = 0;
+            continue;
         }
+        if (frame_refcount(e->pa) != 1u) continue;
+        unsigned b = pc_hash(e->backing_id, e->generation, e->page_index);
+        struct pagecache_ent **pp = &g_pc_bucket[b];
+        while (*pp && *pp != e) pp = &(*pp)->next;
+        if (!*pp) continue;
+        *pp = e->next;
+        pc_clock_remove_locked(e);
+        g_pc_count--;
+        frame_release(e->pa);
+        kfree(e);
+        return 0;
     }
-    if (!best || !best_pp)
-        return -1;
-
-    *best_pp = best->next;
-    g_pc_count--;
-    frame_release(best->pa);
-    kfree(best);
-    return 0;
+    return -1;
 }
 
 int pagecache_get(struct fs_file *file, uint64_t file_off, uint64_t *pa_out)
@@ -198,6 +227,7 @@ int pagecache_get(struct fs_file *file, uint64_t file_off, uint64_t *pa_out)
             goto out;
         }
         hit->last_used = ++g_pc_tick;
+        hit->referenced = 1;
         *pa_out = hit->pa;
         release_irqrestore(&g_pc_lock, irqf);
         if (shmfile) {
@@ -244,16 +274,15 @@ int pagecache_get(struct fs_file *file, uint64_t file_off, uint64_t *pa_out)
             goto out;
         }
         hit->last_used = ++g_pc_tick;
+        hit->referenced = 1;
         *pa_out = hit->pa;
         release_irqrestore(&g_pc_lock, irqf);
         frame_release(pa);
         rc = 0;
         goto out;
     }
-    while (g_pc_count >= PAGECACHE_MAX) {
-        if (pc_evict_one_locked() != 0)
-            break; /* all entries busy: grow the cache instead */
-    }
+    if (g_pc_count >= PAGECACHE_MAX)
+        (void)pc_evict_one_locked();
     {
         struct pagecache_ent *ent = (struct pagecache_ent *)kmalloc(sizeof(*ent));
         if (ent) {
@@ -266,6 +295,7 @@ int pagecache_get(struct fs_file *file, uint64_t file_off, uint64_t *pa_out)
             ent->dsm = shmfile ? 1 : 0;
             ent->next = g_pc_bucket[b];
             g_pc_bucket[b] = ent;
+            pc_clock_add_locked(ent);
             g_pc_count++;
             if (frame_retain(pa) != 0) {
                 release_irqrestore(&g_pc_lock, irqf);
@@ -325,6 +355,7 @@ void pagecache_invalidate(uint64_t backing_id, uint64_t new_generation)
                 } else if (frame_refcount(e->pa) == 1u) {
                     n_drop++;
                     *pp = e->next;
+                    pc_clock_remove_locked(e);
                     g_pc_count--;
                     frame_release(e->pa);
                     kfree(e);

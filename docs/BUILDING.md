@@ -24,10 +24,12 @@ build. To use a legacy file explicitly, pass `CONFIG_FILE=config.cfg` or
 `CONFIG_FILE=config.production.cfg`. Unknown legacy settings and `m` values
 cause import to stop instead of silently changing the configuration.
 
-Kconfig currently exposes built-in boolean settings only. **Loadable modules and
-Linux module compatibility are not implemented.** Selecting an experimental
-option does not mean it is safe: SMP, high-memory paths and Intel framebuffer
-takeover remain experimental. The graphical menu requires an interactive
+Kconfig currently exposes built-in boolean settings only. A narrow Linux 6.6
+LTS x86-64 module ABI is available (`init_module`/`finit_module` for ET_REL
+`.ko` objects with a curated export table), but it is **not** compatibility with
+arbitrary Linux modules or drivers. Selecting an experimental option does not
+mean it is safe: SMP, high-memory paths and Intel framebuffer takeover remain
+experimental. The graphical menu requires an interactive
 terminal; ordinary `make kernel` with an existing configuration does not require
 ncurses. Some historical settings have no current kernel consumer and are
 explicitly labelled as having no effect in the menu. This initial Kconfig
@@ -49,6 +51,11 @@ uses a local initfs image and otherwise fails with an explicit error. There is
 no automatic download of unverified archives. Converting a CPIO image currently
 requires Docker or Podman (see `tools/mkinitfs-squashfs.sh`).
 
+To observe the kernel and active text console in a terminal without a QEMU
+monitor or attached host disk, run `make run-serial QEMU_ACCEL=`. The console
+mirrors output to COM1; it is not yet a serial login or a general capture of
+graphical framebuffer output. Stop QEMU with Ctrl-C.
+
 ```bash
 ./compile kernel                         # kernel only, no root filesystem
 ./compile -j4                           # override default parallelism
@@ -67,3 +74,20 @@ GitHub Actions builds a fresh kernel, switches to production configuration,
 builds an ISO, and uploads artifacts. It does not publish releases or claim a
 successful guest boot. `make test-boot` is an optional local QEMU smoke test;
 its default milestone only confirms that loading the OpenRC executable began.
+
+### XFCE software-rendering defaults
+
+`make iso` prepares lightweight XFCE defaults automatically: xfwm4 compositing
+and GTK animations are off for fresh profiles, appropriate for the current
+fbdev/ShadowFB Xorg path. Existing choices in cached system configuration and
+user homes are preserved; users can re-enable effects in XFCE settings.
+No accessibility services, session components or autostart applications are
+disabled. System font and icon caches are generated inside the staging root
+with its own tools before packing, not on the host's filesystem or at login.
+Cache-generation errors fail the build.
+
+Checks: `python3 tools/test-xfce-performance.py`. For a prepared Debian staging
+root, `python3 tools/test-xfce-performance-sandbox.py ROOTFS` verifies the actual
+xfconf defaults and user overrides in a read-only bubblewrap sandbox. These
+are configuration checks, not measurements of AxonOS desktop startup or FPS.
+Existing ISO/initfs files do not acquire these defaults until rebuilt.

@@ -2316,8 +2316,71 @@ int kernel_execve_from_path(const char *path, const char *const argv[],
     return 0;
 }
 
+/*
+ * A permanent supervisor-only alias for bootstrap exec stacks. The tables
+ * are kernel image BSS; heap backing is pinned for the life of the kernel.
+ * Slot 258 is separate from the optional direct map (slot 256) and user VA.
+ * Tables never change after publication, so no remote TLB invalidation or
+ * reclamation is needed, including while another CPU is running a cloned mm.
+ */
+#define BOOT_EXEC_STACK_BASE 0xffff810000000000ULL
+#define BOOT_EXEC_STACK_SIZE (128u * 1024u)
+#define BOOT_EXEC_STACK_SLOTS 8u
+#define BOOT_EXEC_L4_INDEX ((BOOT_EXEC_STACK_BASE >> 39) & 511u)
+static uint64_t boot_exec_l3[512] __attribute__((aligned(4096)));
+static uint64_t boot_exec_l2[512] __attribute__((aligned(4096)));
+static uint64_t boot_exec_l1[512] __attribute__((aligned(4096)));
+static void *boot_exec_backing[BOOT_EXEC_STACK_SLOTS];
+static unsigned boot_exec_state;
+static unsigned boot_exec_slots;
+
+static int boot_exec_alias_prepare(mm_t *kmm) {
+    unsigned state = __atomic_load_n(&boot_exec_state, __ATOMIC_ACQUIRE);
+    if (state == 2)
+        return 0;
+    unsigned expected = 0;
+    /* Do not spin if an interrupt/reentrant caller encounters initialization. */
+    if (!__atomic_compare_exchange_n(&boot_exec_state, &expected, 1, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return -1;
+    uintptr_t l3 = (uintptr_t)boot_exec_l3, l2 = (uintptr_t)boot_exec_l2;
+    uintptr_t l1 = (uintptr_t)boot_exec_l1;
+    if (!kmm || !kmm->pml4 || l3 >= MMIO_IDENTITY_LIMIT ||
+        l2 >= MMIO_IDENTITY_LIMIT || l1 >= MMIO_IDENTITY_LIMIT)
+        goto fail;
+    for (size_t slot = 0; slot < BOOT_EXEC_STACK_SLOTS; slot++) {
+        void *raw = kmalloc(BOOT_EXEC_STACK_SIZE + PAGE_SIZE_4K - 1);
+        boot_exec_backing[slot] = raw;
+        if (!raw)
+            goto fail;
+        uintptr_t data = ((uintptr_t)raw + PAGE_SIZE_4K - 1) & ~(PAGE_SIZE_4K - 1);
+        if (data < (uintptr_t)raw || data > MMIO_IDENTITY_LIMIT - BOOT_EXEC_STACK_SIZE)
+            goto fail;
+        for (size_t i = 0; i < BOOT_EXEC_STACK_SIZE / PAGE_SIZE_4K; i++)
+            boot_exec_l1[slot * (BOOT_EXEC_STACK_SIZE / PAGE_SIZE_4K) + i] =
+                (data + i * PAGE_SIZE_4K) | PG_PRESENT | PG_RW | PG_NX;
+    }
+    boot_exec_l2[0] = l1 | PG_PRESENT | PG_RW | PG_NX;
+    boot_exec_l3[0] = l2 | PG_PRESENT | PG_RW | PG_NX;
+    uint64_t empty = 0;
+    if (!__atomic_compare_exchange_n(&kmm->pml4[BOOT_EXEC_L4_INDEX], &empty,
+                                     l3 | PG_PRESENT | PG_RW | PG_NX, 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        goto fail;
+    __atomic_store_n(&boot_exec_state, 2, __ATOMIC_RELEASE);
+    return 0;
+fail:
+    for (size_t i = 0; i < BOOT_EXEC_STACK_SLOTS; i++) {
+        if (boot_exec_backing[i])
+            kfree(boot_exec_backing[i]);
+        boot_exec_backing[i] = NULL;
+    }
+    __atomic_store_n(&boot_exec_state, 3, __ATOMIC_RELEASE);
+    return -1;
+}
+
 static int kernel_execve_init_on_safe_stack(const char *path, const char *const argv[],
-                                            const char *const envp[]) {
+                                             const char *const envp[]) {
     if (thread_get_current_user() != NULL)
         return -1;
     thread_t *caller = thread_current();
@@ -2333,6 +2396,12 @@ static int kernel_execve_init_on_safe_stack(const char *path, const char *const 
     mm_t *new_mm = mm_alloc();
     if (!new_mm)
         return -3;
+    /* Fail closed if cloning ever stops preserving this supervisor alias. */
+    if (new_mm->pml4[BOOT_EXEC_L4_INDEX] !=
+        mm_kernel()->pml4[BOOT_EXEC_L4_INDEX]) {
+        mm_release(new_mm);
+        return -3;
+    }
     caller->mm = new_mm;
     mm_switch(new_mm);
 
@@ -2352,25 +2421,31 @@ extern int boot_exec_call_on_stack(const char *path, const char *const argv[],
 
 int kernel_execve_init_from_path(const char *path, const char *const argv[],
                                  const char *const envp[]) {
-    /* The bootstrap stack can lie inside the ELF/mmap user window. Switching
-     * CR3 while executing there replaces the live stack with user pages. */
-    const size_t stack_size = 128u * 1024u;
-    void *stack = kmalloc(stack_size);
-    uintptr_t lo = (uintptr_t)stack;
-    if (!stack || lo < (uintptr_t)USER_STACK_TOP ||
-        lo > (uintptr_t)MMIO_IDENTITY_LIMIT - stack_size) {
-        klogprintf("init: bootstrap exec stack unavailable: addr=%p size=%llu; "
-                   "need kernel-only range [%p, %p)\n",
-                   stack, (unsigned long long)stack_size,
-                   (void *)(uintptr_t)USER_STACK_TOP,
-                   (void *)(uintptr_t)MMIO_IDENTITY_LIMIT);
-        if (stack) kfree(stack);
+    thread_t *caller = thread_current();
+    mm_t *kmm = mm_kernel();
+    /* Previously cloned private roots need not contain this late alias. */
+    if (!caller || thread_get_current_user() ||
+        (caller->mm && caller->mm != kmm) ||
+        (paging_read_cr3() & PG_ADDR_MASK) != (kmm->cr3 & PG_ADDR_MASK) ||
+        boot_exec_alias_prepare(kmm) != 0) {
+        klogprintf("init: bootstrap exec supervisor alias unavailable\n");
         return -3;
     }
+    unsigned slot;
+    for (slot = 0; slot < BOOT_EXEC_STACK_SLOTS; slot++) {
+        unsigned bit = 1u << slot;
+        if (!(__atomic_fetch_or(&boot_exec_slots, bit, __ATOMIC_ACQUIRE) & bit))
+            break;
+    }
+    if (slot == BOOT_EXEC_STACK_SLOTS) {
+        klogprintf("init: bootstrap exec stack reserve exhausted\n");
+        return -3;
+    }
+    uintptr_t lo = (uintptr_t)BOOT_EXEC_STACK_BASE + slot * BOOT_EXEC_STACK_SIZE;
     int rc = boot_exec_call_on_stack(path, argv, envp,
                                      kernel_execve_init_on_safe_stack,
-                                     (void *)(lo + stack_size));
-    kfree(stack);
+                                     (void *)(lo + BOOT_EXEC_STACK_SIZE));
+    __atomic_fetch_and(&boot_exec_slots, ~(1u << slot), __ATOMIC_RELEASE);
     return rc;
 }
 

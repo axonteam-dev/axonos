@@ -59,6 +59,11 @@
 #include <ns.h>
 #include <timekeeping.h>
 #include <cgroup.h>
+#include <kmod.h>
+#include <kernel_pipe.h>
+#include <autofs_ioctl.h>
+#include <autofs_vfs.h>
+#include <autofs_options.h>
 
 /* Opt-in TCP connect/RX console traces (VGA paint is expensive under VMware). */
 #ifndef NET_TCP_TRACE
@@ -151,14 +156,17 @@ static void console_kd_reset_for_dead_owner(thread_t *owner, int tty_idx) {
 
 /* VMware scanout needs explicit UPDATE notifications for userspace mmap
  * stores. While the graphics owner is parked in a wait syscall, retry the
- * presentation at a bounded rate rather than relying only on syscall entry. */
+ * presentation at a bounded rate rather than relying only on syscall entry.
+ * The old 50ms budget imposed a ~20Hz ceiling even when Xorg had rendered
+ * another frame. This is a presentation budget, not a poll/epoll timeout:
+ * never sleep here or alter readiness/return values to enforce it. */
 static void console_graphics_wait_present(thread_t *owner) {
     static uint64_t next_ms;
     if (!video_kd_graphics() || !console_graphics_owned_by(owner)) return;
     uint64_t now = time_monotonic_ms();
     uint64_t next = __atomic_load_n(&next_ms, __ATOMIC_RELAXED);
     if (now < next) return;
-    if (!__atomic_compare_exchange_n(&next_ms, &next, now + 50, 0,
+    if (!__atomic_compare_exchange_n(&next_ms, &next, now + 16, 0,
                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     fbdev_sync_user_frontbuffer();
 }
@@ -1151,63 +1159,11 @@ static void fork_assign_child_return_rip(thread_t *parent, thread_t *child);
 static int user_read_u64(const void *uaddr, uint64_t *out);
 static int user_read_u8(const void *uaddr, uint8_t *out);
 
-/* Close every fd, collapsing aliases so a wrong refcount cannot double-free. */
+/* Detach each descriptor through the same lock used by retained fd lookups. */
 static void thread_close_all_fds(thread_t *cur) {
     if (!cur) return;
-    process_t *proc = cur->process;
-    /*
-     * Authoritative table is process->fds. CLONE_THREAD workers open DNS/TCP
-     * sockets into that table while leader->fds[n] stays NULL. Walking only
-     * the leader's mirror left those sockets in ksock_registry after curl
-     * exit — they stole the next curl's UDP DNS replies → error 6.
-     */
-    if (proc) {
-        for (int i = 0; i < PROCESS_MAX_FD && i < THREAD_MAX_FD; i++) {
-            struct fs_file *f = proc->fds[i];
-            if (!f) continue;
-            int n = 0;
-            for (int j = i; j < PROCESS_MAX_FD && j < THREAD_MAX_FD; j++) {
-                if (proc->fds[j] != f) continue;
-                proc->fds[j] = NULL;
-                proc->fd_cloexec[j] = 0;
-                fs_file_fd_close(f);
-                n++;
-            }
-            int nt = thread_get_count();
-            for (int ti = 0; ti < nt; ti++) {
-                thread_t *t = thread_get_by_index(ti);
-                if (!t || t->process != proc) continue;
-                for (int j = 0; j < THREAD_MAX_FD; j++)
-                    if (t->fds[j] == f)
-                        t->fds[j] = NULL;
-            }
-            for (int k = 0; k < n; k++)
-                fs_file_free(f);
-        }
-        /* Thread slots mirror the shared table and can contain dangling
-         * pointers after another thread closed/reused a descriptor. They do
-         * not own a second descriptor reference for the process leader. */
-        for (int i = 0; i < THREAD_MAX_FD; i++)
-            cur->fds[i] = NULL;
-        return;
-    }
-    for (int i = 0; i < THREAD_MAX_FD; i++) {
-        struct fs_file *f = cur->fds[i];
-        if (!f) continue;
-        int n = 0;
-        for (int j = i; j < THREAD_MAX_FD; j++) {
-            if (cur->fds[j] == f) {
-                cur->fds[j] = NULL;
-                n++;
-            }
-        }
-        if (!proc) {
-            for (int k = 0; k < n; k++)
-                fs_file_fd_close(f);
-        }
-        for (int k = 0; k < n; k++)
-            fs_file_free(f);
-    }
+    for (int i = 0; i < THREAD_MAX_FD; i++)
+        (void)thread_fd_close_for(cur, i);
 }
 
 static int fork_user_stack_va_ok(const thread_t *t, uint64_t va) {
@@ -2643,12 +2599,10 @@ void exec_vfork_release_parent(thread_t *child) {
 static void thread_forget_shared_fds(thread_t *cur) {
     if (!cur) return;
     for (int fd = 0; fd < THREAD_MAX_FD; ++fd) {
-        struct fs_file *f = cur->fds[fd];
-        cur->fds[fd] = NULL;
-        if (f && !cur->process) {
-            fs_file_fd_close(f);
-            fs_file_free(f);
-        }
+        if (cur->process)
+            cur->fds[fd] = NULL; /* non-owning mirror */
+        else
+            (void)thread_fd_close_for(cur, fd);
     }
 }
 
@@ -2795,6 +2749,7 @@ static void *copy_from_user_safe(const void *uptr, size_t count, size_t max, siz
 #define ECHILD  10
 /* filename too long */
 #define ENAMETOOLONG 36
+#define EOVERFLOW 75
 #define EAGAIN  11
 #define EINTR   4
 #define EPIPE   32
@@ -3262,8 +3217,8 @@ static ssize_t eventfd_read_bytes(eventfd_t *e, void *buf, size_t cnt, thread_t 
             }
             int tid = (int)(cur && cur->tid ? cur->tid : 1);
             e->reader_waiter_tid = tid;
-            release_irqrestore(&e->lock, fl);
             thread_block(tid);
+            release_irqrestore(&e->lock, fl);
             thread_yield();
             continue;
         }
@@ -3293,15 +3248,16 @@ static ssize_t eventfd_write_bytes(eventfd_t *e, const void *buf, size_t cnt, th
     for (;;) {
         unsigned long fl = 0;
         acquire_irqsave(&e->lock, &fl);
-        if (e->count > (uint64_t)-1 - add) {
+        /* UINT64_MAX is reserved by Linux eventfd; maximum is UINT64_MAX-1. */
+        if (e->count > ((uint64_t)-2) - add) {
             if (e->nonblock) {
                 release_irqrestore(&e->lock, fl);
                 return -EAGAIN;
             }
             int tid = (int)(cur && cur->tid ? cur->tid : 1);
             e->writer_waiter_tid = tid;
-            release_irqrestore(&e->lock, fl);
             thread_block(tid);
+            release_irqrestore(&e->lock, fl);
             thread_yield();
             continue;
         }
@@ -3516,6 +3472,47 @@ static ssize_t pipe_write_bytes(pipe_t *p, const void *buf, size_t cnt, thread_t
         thread_yield();
     }
     return (ssize_t)written;
+}
+
+int kernel_pipe_write_packet(struct fs_file *file, const void *data, size_t length)
+{
+    pipe_t *p;
+    size_t used, available, first;
+    unsigned long flags = 0;
+
+    if (!file || file->type != FS_TYPE_PIPE || !fs_pipe_is_write_end(file) ||
+        !file->driver_private || !data || !length)
+        return -EINVAL;
+    p = (pipe_t *)file->driver_private;
+    acquire_irqsave(&p->lock, &flags);
+    if (p->refcount < 2) {
+        release_irqrestore(&p->lock, flags);
+        return -EPIPE;
+    }
+    if (length >= p->size) {
+        release_irqrestore(&p->lock, flags);
+        return -EINVAL;
+    }
+    used = p->head >= p->tail ? p->head - p->tail :
+           p->size - p->tail + p->head;
+    available = p->size - 1 - used;
+    if (length > available) {
+        release_irqrestore(&p->lock, flags);
+        return -EAGAIN;
+    }
+    first = p->size - p->head;
+    if (first > length)
+        first = length;
+    memcpy(p->buf + p->head, data, first);
+    if (first < length)
+        memcpy(p->buf, (const char *)data + first, length - first);
+    p->head = (p->head + length) % p->size;
+    if (p->reader_waiter_tid >= 0) {
+        thread_unblock(p->reader_waiter_tid);
+        p->reader_waiter_tid = -1;
+    }
+    release_irqrestore(&p->lock, flags);
+    return 0;
 }
 
 /* ---------- Minimal IPv4/ICMP raw socket backend (for ping) ---------- */
@@ -12573,6 +12570,104 @@ static uint64_t syscall_remove_path(const char *path, int remove_dir) {
     return ret_err(r < 0 ? -r : EIO);
 }
 
+#if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
+/* ISMOUNTPOINT without a mount fd is useful independently of autofs mounts.
+ * Typed searches and covered autofs mount fds need the mount-object VFS. */
+static int syscall_autofs_ismountpoint(thread_t *cur,
+                                       struct axon_autofs_dev_ioctl *p)
+{
+    struct fs_file *f = thread_fd_take_ref(cur, p->ioctlfd);
+    if (f) {
+        int is_autofs = axon_autofs_vfs_file_runtime(f) != NULL;
+        fs_file_free(f);
+        return is_autofs ? -EOPNOTSUPP : -EINVAL;
+    }
+    if (p->ismountpoint.in.type != 0)
+        return -EOPNOTSUPP;
+    char path[512], resolved[512];
+    const char *prefix = p->path[0] == '/' ? task_fs_root(cur) :
+                         (cur && cur->cwd[0] ? cur->cwd : task_fs_root(cur));
+    if (strlen(prefix) + strlen(p->path) + 2 >= sizeof(path))
+        return -ENAMETOOLONG;
+    resolve_kernel_path(cur, p->path, path, sizeof(path));
+    if (fs_resolve_symlink_path(path, resolved, sizeof(resolved)) != 0)
+        return -ENOENT;
+    struct stat st;
+    if (vfs_stat(resolved, &st) != 0)
+        return -ENOENT;
+    /* Linux new_encode_dev() from the libc-compatible stat dev_t. */
+    uint64_t dev = (uint64_t)st.st_dev;
+    uint64_t major = ((dev >> 8) & 0xfffULL) | ((dev >> 32) & ~0xfffULL);
+    uint64_t minor = (dev & 0xffULL) | ((dev >> 12) & ~0xffULL);
+    if (major >= (1ULL << 12) || minor >= (1ULL << 20))
+        return -EOVERFLOW;
+    p->ismountpoint.out.devid = (uint32_t)((major << 8) |
+        (minor & 0xffULL) | ((minor & ~0xffULL) << 12));
+    p->ismountpoint.out.magic = 0;
+    struct fs_driver *drv = fs_get_mount_driver_exact(resolved);
+    if (!drv)
+        return 0;
+    const char *name = drv->ops ? drv->ops->name : NULL;
+    if (!name) return -EOPNOTSUPP;
+    if (!strcmp(name, "tmpfs"))
+        p->ismountpoint.out.magic = 0x01021994;
+    else if (!strcmp(name, "devfs") || !strcmp(name, "devtmpfs"))
+        p->ismountpoint.out.magic = 0x01021997;
+    else if (!strcmp(name, "ramfs"))
+        p->ismountpoint.out.magic = 0x858458f6;
+    else if (!strcmp(name, "procfs") || !strcmp(name, "proc"))
+        p->ismountpoint.out.magic = 0x9fa0;
+    else if (!strcmp(name, "sysfs"))
+        p->ismountpoint.out.magic = 0x62656572;
+    else if (!strcmp(name, "autofs"))
+        p->ismountpoint.out.magic = 0x0187;
+    else if (!strcmp(name, "overlay") || !strcmp(name, "overlayfs"))
+        p->ismountpoint.out.magic = 0x794c7630;
+    else
+        return -EOPNOTSUPP;
+    return 1;
+}
+
+static int syscall_autofs_openmount(thread_t *cur,
+                                    struct axon_autofs_dev_ioctl *p)
+{
+    uint32_t device = p->openmount.devid;
+    if (!device) return -EINVAL;
+    p->ioctlfd = -1;
+    const char *prefix = p->path[0] == '/' ? task_fs_root(cur) :
+                         (cur && cur->cwd[0] ? cur->cwd : task_fs_root(cur));
+    char path[512];
+    if (strlen(prefix) + strlen(p->path) + 2 >= sizeof(path))
+        return -ENAMETOOLONG;
+    resolve_kernel_path(cur, p->path, path, sizeof(path));
+    int error;
+    /* Use the mount-table path directly. A normal VFS walk here could trigger
+     * the mount and deadlock a privileged recovery process outside daemon pgid.
+     * Symlink aliases are not accepted by this lookup yet. */
+    struct fs_file *file = axon_autofs_vfs_control_file(path, device, &error);
+    if (!file) return error;
+    int fd = thread_fd_alloc_cloexec(file);
+    if (fd < 0) {
+        fs_file_free(file);
+        return fd;
+    }
+    p->ioctlfd = fd;
+    return 0;
+}
+
+static int syscall_autofs_mount_command(thread_t *cur, unsigned int request,
+                                        struct axon_autofs_dev_ioctl *p)
+{
+    struct fs_file *file = thread_fd_take_ref(cur, p->ioctlfd);
+    if (!file) return -EBADF;
+    struct axon_autofs_mount *mount = axon_autofs_vfs_file_runtime(file);
+    int result = mount ? axon_autofs_mount_ioctl(mount, request, p,
+                                                  (uint32_t)cur->pgid) : -EINVAL;
+    fs_file_free(file);
+    return result;
+}
+#endif
+
 /* Keep the large syscall switch below the fixed 0x400000 user ET_EXEC base. */
 static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
     uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
@@ -18962,21 +19057,9 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
         }
         case 32: { /* dup(oldfd) */
             int oldfd = (int)a1;
-            if (oldfd < 0 || oldfd >= THREAD_MAX_FD) return ret_err(EBADF);
-            struct fs_file *f = syscall_fd_get(cur, oldfd);
-            if (!f) return ret_err(EBADF);
-            for (int i = 0; i < THREAD_MAX_FD; i++) {
-                if (syscall_fd_get(cur, i) == NULL) {
-                    cur->fds[i] = f;
-                    if (cur->process)
-                        cur->process->fds[i] = f;
-                    if (f->refcount <= 0) f->refcount = 1;
-                    else f->refcount++;
-                    fs_file_fd_open(f);
-                    return (uint64_t)i;
-                }
-            }
-            return ret_err(EMFILE);
+            int result = thread_fd_dup_min(cur, oldfd, 0, 0);
+            return result == -24 ? ret_err(EMFILE) :
+                   result < 0 ? ret_err(EBADF) : (uint64_t)result;
         }
         case SYS_dup2: { /* dup2(oldfd, newfd) — Linux 33; getty/nano need this to dup TTY to stdin/stdout/stderr */
             int oldfd = (int)a1;
@@ -19072,6 +19155,12 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
             };
             int duplicate_cloexec = (cmd == F_DUPFD_CLOEXEC);
             if (fd < 0 || fd >= THREAD_MAX_FD) return ret_err(EBADF);
+            if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
+                if (arg < 0 || arg >= THREAD_MAX_FD) return ret_err(EINVAL);
+                int result = thread_fd_dup_min(cur, fd, arg, duplicate_cloexec);
+                return result == -24 ? ret_err(EMFILE) :
+                       result < 0 ? ret_err(EBADF) : (uint64_t)result;
+            }
             struct fs_file *f = syscall_fd_get(cur, fd);
             if (!f) return ret_err(EBADF);
             if (cmd == F_GET_SEALS)
@@ -19178,26 +19267,6 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                 if (arg < 0 || arg > 64) return ret_err(EINVAL);
                 if (sk) sk->sigio_signum = arg;
                 return 0;
-            } else if (cmd == F_DUPFD) {
-                /* Linux: allocate lowest available fd >= arg */
-                int minfd = arg;
-                if (minfd < 0) minfd = 0;
-                if (minfd >= THREAD_MAX_FD) return ret_err(EINVAL);
-                for (int i = minfd; i < THREAD_MAX_FD; i++) {
-                    if (syscall_fd_get(cur, i) == NULL) {
-                        cur->fds[i] = f;
-                        if (cur->process) {
-                            cur->process->fds[i] = f;
-                            cur->process->fd_cloexec[i] =
-                                duplicate_cloexec ? 1 : 0;
-                        }
-                        if (f->refcount <= 0) f->refcount = 1;
-                        else f->refcount++;
-                        fs_file_fd_open(f);
-                        return (uint64_t)i;
-                    }
-                }
-                return ret_err(EMFILE);
             }
             return ret_err(EINVAL);
         }
@@ -19269,6 +19338,9 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                     if (strcmp(md->ops->name, "proc") == 0 || strcmp(md->ops->name, "procfs") == 0) {
                         ksf.f_type = 0x9fa0;
                         ksf.f_blocks = ksf.f_bfree = ksf.f_bavail = 0;
+                    } else if (strcmp(md->ops->name, "autofs") == 0) {
+                        ksf.f_type = 0x0187; /* AUTOFS_SUPER_MAGIC */
+                        ksf.f_blocks = ksf.f_bfree = ksf.f_bavail = 0;
                     } else if (strcmp(md->ops->name, "sysfs") == 0) {
                         ksf.f_type = 0x62656572;
                         ksf.f_blocks = ksf.f_bfree = ksf.f_bavail = 0;
@@ -19313,6 +19385,9 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                 if (strcmp(md->ops->name, "proc") == 0 ||
                     strcmp(md->ops->name, "procfs") == 0) {
                     ksf.f_type = 0x9fa0;
+                    ksf.f_blocks = ksf.f_bfree = ksf.f_bavail = 0;
+                } else if (strcmp(md->ops->name, "autofs") == 0) {
+                    ksf.f_type = 0x0187; /* AUTOFS_SUPER_MAGIC */
                     ksf.f_blocks = ksf.f_bfree = ksf.f_bavail = 0;
                 } else if (strcmp(md->ops->name, "sysfs") == 0) {
                     ksf.f_type = 0x62656572;
@@ -20717,6 +20792,68 @@ kfree(path);
                 return ret_err(EBADF);
             }
 
+#if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
+            if (devfs_is_autofs_control(f)) {
+                struct axon_autofs_dev_ioctl header;
+                void *control;
+                size_t length;
+                int result;
+
+                if (req > 0xffffffffULL ||
+                    (uint32_t)req < AXON_AUTOFS_DEV_IOCTL_VERSION ||
+                    (uint32_t)req > AXON_AUTOFS_DEV_IOCTL_ISMOUNTPOINT)
+                    return ret_err(ENOTTY);
+                if ((uint32_t)req != AXON_AUTOFS_DEV_IOCTL_VERSION &&
+                    (uint32_t)req != AXON_AUTOFS_DEV_IOCTL_ISMOUNTPOINT &&
+                    !syscall_task_capable(cur, AXON_CAP_SYS_ADMIN))
+                    return ret_err(EPERM);
+                if (!argp || copy_from_user_raw(&header, argp, sizeof(header)) != 0)
+                    return ret_err(EFAULT);
+                length = header.size;
+                if (length < sizeof(header)) return ret_err(EINVAL);
+                if (length > sizeof(header) + 4096u) return ret_err(ENAMETOOLONG);
+                control = kmalloc(length);
+                if (!control) return ret_err(ENOMEM);
+                if (copy_from_user_raw(control, argp, length) != 0) {
+                    kfree(control);
+                    return ret_err(EFAULT);
+                }
+                /* Fix the size to the first, bounded copy, as Linux does. */
+                ((struct axon_autofs_dev_ioctl *)control)->size = (uint32_t)length;
+                if ((uint32_t)req == AXON_AUTOFS_DEV_IOCTL_CLOSEMOUNT) {
+                    result = axon_autofs_validate_ioctl((unsigned int)req, control, length);
+                    if (!result) {
+                        int mountfd = ((struct axon_autofs_dev_ioctl *)control)->ioctlfd;
+                        result = thread_fd_close_for(cur, mountfd) == 0 ? 0 : -EBADF;
+                    }
+                } else if ((uint32_t)req == AXON_AUTOFS_DEV_IOCTL_ISMOUNTPOINT) {
+                    result = axon_autofs_validate_ioctl((unsigned int)req, control, length);
+                    if (!result)
+                        result = syscall_autofs_ismountpoint(cur, control);
+                } else if ((uint32_t)req == AXON_AUTOFS_DEV_IOCTL_OPENMOUNT) {
+                    result = axon_autofs_validate_ioctl((unsigned int)req, control, length);
+                    if (!result)
+                        result = syscall_autofs_openmount(cur, control);
+                } else if ((uint32_t)req == AXON_AUTOFS_DEV_IOCTL_PROTOVER ||
+                           (uint32_t)req == AXON_AUTOFS_DEV_IOCTL_PROTOSUBVER ||
+                           (uint32_t)req == AXON_AUTOFS_DEV_IOCTL_READY ||
+                           (uint32_t)req == AXON_AUTOFS_DEV_IOCTL_FAIL ||
+                           (uint32_t)req == AXON_AUTOFS_DEV_IOCTL_TIMEOUT ||
+                           (uint32_t)req == AXON_AUTOFS_DEV_IOCTL_CATATONIC) {
+                    result = axon_autofs_validate_ioctl((unsigned int)req, control, length);
+                    if (!result)
+                        result = syscall_autofs_mount_command(cur, (unsigned int)req, control);
+                } else {
+                    result = axon_autofs_dispatch_ioctl((unsigned int)req, control, length);
+                }
+                /* ISMOUNTPOINT returns 1, not merely a successful zero. */
+                if (result >= 0 && copy_to_user_safe(argp, control, sizeof(header)) != 0)
+                    result = -EFAULT;
+                kfree(control);
+                if (result < 0) return ret_err(-result);
+                return (uint64_t)result;
+            }
+#endif
             /* Common ioctl numbers on Linux x86_64 */
             enum {
                 TCGETS    = 0x5401,
@@ -23917,7 +24054,8 @@ kfree(path);
             if (rc_st != 0) {
                 if (pid1_dl_trace_thread(cur) && pid1_dl_trace_path(path))
                     kprintf("dl-trace stat ENOENT path=%s\n", path);
-                return ret_err(ENOENT);
+                int open_error = fs_file_open_error_get();
+                return ret_err(open_error ? open_error : ENOENT);
             }
             if (pid1_dl_trace_thread(cur) && pid1_dl_trace_path(path))
                 pid1_dl_log_stat(num == SYS_lstat ? "lstat-ok" : "stat-ok", path);
@@ -24112,7 +24250,8 @@ kfree(path);
                         devel_printf("pid1 newfstatat ENOENT path=%s flags=0x%x dirfd=%d\n", path, flags, dirfd);
                     if (pid1_dl_trace_thread(cur) && pid1_dl_trace_path(path))
                         kprintf("dl-trace newfstatat ENOENT path=%s flags=0x%x dirfd=%d\n", path, flags, dirfd);
-                    return ret_err(ENOENT);
+                    int open_error = fs_file_open_error_get();
+                    return ret_err(open_error ? open_error : ENOENT);
                 }
                 if (pid1_dl_trace_thread(cur) && pid1_dl_trace_path(path))
                     pid1_dl_log_stat("newfstatat-ok", path);
@@ -24963,7 +25102,42 @@ kfree(path);
 
             int rc = -1;
             int errno_out = EINVAL;
-            if (strcmp(k_type, "proc") == 0 || strcmp(k_type, "procfs") == 0) {
+            if (strcmp(k_type, "autofs") == 0) {
+#if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
+                struct stat target_stat;
+                if (!data_u) {
+                    errno_out = EINVAL;
+                } else if (vfs_stat(target, &target_stat) != 0) {
+                    errno_out = ENOENT;
+                } else if ((target_stat.st_mode & 0170000u) != S_IFDIR) {
+                    errno_out = ENOTDIR;
+                } else {
+                    char *data = copy_user_cstr(data_u, 4096);
+                    if (!data) {
+                        errno_out = EFAULT;
+                    } else {
+                        struct axon_autofs_mount_options options;
+                        int result = axon_autofs_parse_mount_options(data,
+                            (uint32_t)cur->pgid, (uint32_t)cur->euid,
+                            (uint32_t)cur->egid, &options);
+                        kfree(data);
+                        if (!result) {
+                            struct fs_file *pipe = thread_fd_take_ref(cur, options.pipe_fd);
+                            if (!pipe) {
+                                result = -EBADF;
+                            } else {
+                                result = axon_autofs_vfs_mount(target, &options, pipe);
+                                fs_file_free(pipe);
+                            }
+                        }
+                        if (result < 0) errno_out = -result;
+                        else rc = result;
+                    }
+                }
+#else
+                errno_out = EOPNOTSUPP;
+#endif
+            } else if (strcmp(k_type, "proc") == 0 || strcmp(k_type, "procfs") == 0) {
                 struct fs_driver *md = fs_get_mount_driver_exact(target);
                 if (md && md->ops && md->ops->name &&
                     (strcmp(md->ops->name, "proc") == 0 || strcmp(md->ops->name, "procfs") == 0)) {
@@ -25021,7 +25195,8 @@ kfree(path);
                         /* Linux mount(8): already mounted same type → success for
                          * our virtual mounts (OpenRC remounts are no-ops). */
                         rc = 0;
-                    } else if (md) {
+                    } else if (md && (!md->ops || !md->ops->name ||
+                                      strcmp(md->ops->name, "autofs") != 0)) {
                         errno_out = EBUSY;
                         kprintf("mount: tmpfs EBUSY on %s have=%s\n", target,
                                 md->ops && md->ops->name ? md->ops->name : "?");
@@ -26183,6 +26358,57 @@ if (is_watch_proc(cur)) {
                 }
                 thread_sleep((uint32_t)(remaining > 0 && remaining < 2 ? remaining : 2));
             }
+        }
+        case SYS_init_module: {
+            /* init_module(void __user *umod, unsigned long len,
+             *              const char __user *uargs) */
+            if (!syscall_task_capable(cur, AXON_CAP_SYS_MODULE)) return ret_err(EPERM);
+            if (cur && cur->process && cur->process->no_new_privs) return ret_err(EPERM);
+            if (!a1 || a2 == 0 || a2 > KMOD_MAX_IMAGE_SIZE) return ret_err(EINVAL);
+            if (a3) {
+                char first;
+                if (copy_from_user_raw(&first, (const void *)(uintptr_t)a3, 1) != 0)
+                    return ret_err(EFAULT);
+                if (first) return ret_err(EOPNOTSUPP);
+            }
+            if (!user_range_ok((const void *)(uintptr_t)a1, (size_t)a2)) return ret_err(EFAULT);
+            size_t copied = 0;
+            void *image = copy_from_user_safe((const void *)(uintptr_t)a1, (size_t)a2,
+                                             (size_t)a2, &copied);
+            if (!image || copied != (size_t)a2) {
+                if (image) kfree(image);
+                return ret_err(EFAULT);
+            }
+            int krc = kmod_load(image, (size_t)a2, NULL, NULL);
+            kfree(image);
+            return krc == 0 ? 0 : ret_err(-krc);
+        }
+        case SYS_finit_module: {
+            /* finit_module(int fd, const char __user *param_values, int flags) */
+            if (!syscall_task_capable(cur, AXON_CAP_SYS_MODULE)) return ret_err(EPERM);
+            if (cur && cur->process && cur->process->no_new_privs) return ret_err(EPERM);
+            if (a3 != 0) return ret_err(EINVAL);
+            if (a2) {
+                char first;
+                if (copy_from_user_raw(&first, (const void *)(uintptr_t)a2, 1) != 0)
+                    return ret_err(EFAULT);
+                if (first) return ret_err(EOPNOTSUPP);
+            }
+            struct fs_file *file = syscall_fd_get(cur, (int)a1);
+            if (!file) return ret_err(EBADF);
+            int krc = kmod_load_file(file, NULL);
+            return krc == 0 ? 0 : ret_err(-krc);
+        }
+        case SYS_delete_module: {
+            /* delete_module(const char __user *name, unsigned int flags) */
+            if (!syscall_task_capable(cur, AXON_CAP_SYS_MODULE)) return ret_err(EPERM);
+            if (cur && cur->process && cur->process->no_new_privs) return ret_err(EPERM);
+            if (!a1 || a2 != 0) return ret_err(EINVAL);
+            char *name = copy_user_cstr((const char *)(uintptr_t)a1, KMOD_NAME_LEN + 1);
+            if (!name) return ret_err(EFAULT);
+            int krc = kmod_unload(name, (unsigned int)a2);
+            kfree(name);
+            return krc == 0 ? 0 : ret_err(-krc);
         }
         default:
             /* Keep unknown syscalls mostly silent; log a few for docker/containerd. */

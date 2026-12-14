@@ -1,4 +1,5 @@
 #include <devfs.h>
+#include <serial.h>
 #include <heap.h>
 #include <fs.h>
 #include <ramfs.h>
@@ -27,6 +28,11 @@
 #include <font.h>
 #include <vt.h>
 
+static char devfs_autofs_control_marker;
+
+int devfs_is_autofs_control(const struct fs_file *file) {
+    return file && file->driver_private == &devfs_autofs_control_marker;
+}
 
 /* Linux x86 termbits (same as fs/virt/pty.c). */
 #define TTY_IGNCR   0x00000080u
@@ -758,6 +764,7 @@ static void devfs_tty_vt_reset(struct devfs_tty *tty) {
 void devfs_tty_console_write_locked(struct devfs_tty *tty, const char *s, size_t n) {
     if (!tty || !s || n == 0)
         return;
+    serial_console_write(s, n);
 
     /*
      * printk is not a userspace VT writer.  Render it without touching the
@@ -2010,6 +2017,8 @@ static ssize_t devfs_tty_write_stream(struct devfs_tty *t, const char *s,
                                       size_t size, const char *path) {
     if (!t || !s) return -1;
     int idx = t->id;
+    if (idx == devfs_active)
+        serial_console_write(s, size);
     /* Keep parsing into the tty's backing store, but never paint glyphs,
      * cursor moves or scroll operations into a userspace-owned framebuffer. */
     int tty_on_vga_batch = (idx == devfs_active && !video_kd_graphics());
@@ -2679,6 +2688,15 @@ int devfs_fill_stat(struct fs_file *file, struct stat *st) {
     memset(st, 0, sizeof(*st));
 
     const char *p = file->path ? file->path : "";
+#if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
+    if (devfs_is_autofs_control(file)) {
+        st->st_ino = 2235;
+        st->st_mode = (mode_t)(S_IFCHR | 0600);
+        st->st_nlink = 1;
+        st->st_rdev = MKDEV(10, 235);
+        return 0;
+    }
+#endif
     /* directory /dev */
     if (strcmp(p, "/dev") == 0 || strcmp(p, "/dev/") == 0 || file->type == FS_TYPE_DIR) {
         st->st_ino = 2;
@@ -3037,6 +3055,15 @@ int devfs_unregister(void) {
 }
 
 int devfs_is_ready(void) { return devfs_ready; }
+
+int devfs_register_autofs_control(void) {
+#if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
+    if (!devfs_ready) return -19;
+    return devfs_create_char_node("/dev/autofs", &devfs_autofs_control_marker);
+#else
+    return -95;
+#endif
+}
 
 static int devfs_tty_try_erase(struct devfs_tty *t, int tty) {
     if (!t || t->in_count <= 0) return 0;

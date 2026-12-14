@@ -6,13 +6,19 @@ config KERNEL_LOG_TIME
 	bool "Timestamps in kernel log"
 
 config AXON_EXPERIMENTAL_SMP
-	bool "Experimental SMP"
+	bool "Symmetric multiprocessing (SMP)"
+	default y
 	help
-	  Enable application processors. SMP remains experimental: page-table
-	  synchronization and remote TLB invalidation are not complete.
+	  Enable application processors. Remote TLB invalidation and page-table
+	  synchronization have not yet been fully implemented.
 
 config AXON_PRODUCTION
 	bool "Production diagnostics policy"
+
+config MODULES
+	bool "Loadable ELF modules"
+	modules
+	default y
 
 endmenu
 
@@ -25,6 +31,25 @@ config EXT2_SUPPORT
 	bool "ext2"
 config ISO9660_SUPPORT
 	bool "ISO 9660"
+config AUTOFS_PROTOCOL
+	bool "Autofs v5 protocol and request management"
+	default y
+	help
+	  Build Linux autofs v5 packet and request-management support.
+config AUTOFS_CONTROL_DEVICE
+	bool "Autofs control device"
+	depends on AUTOFS_PROTOCOL
+	default n
+	help
+	  Expose the autofs device-control interface.
+config AUTOFS_FS
+	tristate "Autofs direct-v5 filesystem (autofs4)"
+	depends on AUTOFS_CONTROL_DEVICE
+	default m
+	help
+	  Direct v5 automounts using a retained daemon pipe and device ioctls.
+	  Module mode builds the AxonOS-profile autofs4.ko registration front end;
+	  the native engine remains part of the kernel. Expiry is separate.
 endmenu
 
 menu "Network"
@@ -98,4 +123,4 @@ config GEN_NET_FOLDER
 	bool "Legacy network directory setting (currently no effect)"
 endmenu
 
-comment "Loadable kernel modules are not implemented; all options are built-in."
+comment "Linux 6.6 ET_REL modules use a curated ABI profile."

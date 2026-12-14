@@ -58,6 +58,9 @@
 #include <serial.h>
 #include <usb.h>
 #include <exec.h>
+#include <kmod.h>
+#include <autofs_vfs.h>
+#include <mount_deferred.h>
 #include <klog.h>
 #include <boot_logo.h>
 #include <debug.h>
@@ -854,6 +857,9 @@ void kernel_sysfs_populate_default(void) {
         keyboard_publish_sysfs();
         mouse_publish_sysfs();
         syscall_net_sysfs_publish();
+#if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
+        axon_autofs_publish_sysfs();
+#endif
 }
 
 static int boot_try_run_init(void) {
@@ -1691,6 +1697,10 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
                         for (;;);
                 klogprintf("boot: no initfs; using temporary ramfs root for disk boot\n");
         }
+#if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
+        if (mount_deferred_start() != 0)
+                klogprintf("autofs: unable to start mount reaper\n");
+#endif
         /* register devfs and mount at /dev so /dev/tty0, /dev/console etc. exist before init/getty */
         if (devfs_register() == 0) {
                 klogprintf("devfs: registering devfs\n");
@@ -1745,6 +1755,12 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
         } else {
                 klogprintf("devfs: failed to register\n");
         }
+#if defined(AUTOFS_FS) && AUTOFS_FS
+        if (axon_autofs_register() != 0)
+                klogprintf("autofs: unable to register filesystem/control device\n");
+#endif
+        /* Module init may register real devices, so devfs must exist first. */
+        kmod_init();
         /* Fbcon before long PCI/disk logs: otherwise klog uses VGA 80x25 and lines wrap ~66 chars with timestamps. */
         if (vmwgfx_kernel_init() == 0) {
                 devfs_tty_realloc_for_console();

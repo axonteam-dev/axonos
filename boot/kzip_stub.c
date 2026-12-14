@@ -1,9 +1,11 @@
 #include <stdint.h>
 #include <stddef.h>
+#include <bootmem.h>
 
 extern const unsigned char _binary_build_payload_lz4_start[];
 extern const unsigned char _binary_build_payload_lz4_end[];
 extern const uint8_t _end[]; /* end of the live compressed stub, including BSS */
+extern uint32_t legacy_vga_enabled;
 
 typedef struct __attribute__((packed)) {
         unsigned char e_ident[16];
@@ -107,45 +109,21 @@ static int looks_cpio_newc(const uint8_t *p, size_t n) {
                p[3] == '7' && p[4] == '0' && (p[5] == '1' || p[5] == '2');
 }
 
-/*
- * Highest usable RAM byte reachable by the bootstrap identity map.
- * MB2 may report remapped RAM above 4 GiB, but module tags are 32-bit and the
- * decompressor has no high direct map yet.
- */
-static uint64_t mb2_identity_ram_top(const uint8_t *mb, uint32_t total_size) {
-        const uint64_t identity_limit = 0x100000000ull;
-        uint32_t off = 8;
-        uint64_t top = 0;
-        while (off + 8u <= total_size) {
-                uint32_t tag_type = rd32(mb + off);
-                uint32_t tag_size = rd32(mb + off + 4);
-                if (tag_size < 8u) break;
-                if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size) break;
-                if (tag_type == 0u) break;
-                /* mmap: type 6 */
-                if (tag_type == 6u && tag_size >= 16u) {
-                        uint32_t entry_size = rd32(mb + off + 8);
-                        uint32_t entry_ver = rd32(mb + off + 12);
-                        (void)entry_ver;
-                        if (entry_size >= 20u) {
-                                uint32_t eoff = off + 16u;
-                                while (eoff + entry_size <= off + tag_size) {
-                                        uint64_t base = rd64(mb + eoff);
-                                        uint64_t len = rd64(mb + eoff + 8);
-                                        uint32_t typ = rd32(mb + eoff + 16);
-                                        if (typ == 1u && len > 0 && base < identity_limit &&
-                                            base + len > base) {
-                                                uint64_t end = base + len;
-                                                if (end > identity_limit) end = identity_limit;
-                                                if (end > top) top = end;
-                                        }
-                                        eoff += entry_size;
-                                }
-                        }
-                }
-                off += (tag_size + 7u) & ~7u;
-        }
-        return top;
+/* Exclude firmware reservations, framebuffer, other modules, copied tags and
+ * the live decompressor. The selected module may overlap its destination:
+ * memmove handles that case and its old interval can be reused. */
+static int kzip_find_initfs_park(const uint8_t *mb, uint32_t module_offset,
+                                 uint64_t size, uint64_t stub_end,
+                                 uint64_t *park) {
+        static struct bootmem map;
+        if (stub_end < 0x08000000ULL ||
+            bootmem_from_multiboot_except_module(&map, 0x36d76289u, mb,
+                                                 0x100000000ULL,
+                                                 module_offset) != 0 ||
+            bootmem_reserve(&map, 0, stub_end) != 0)
+                return -1;
+        return bootmem_find_topdown(&map, size, 0x200000ULL, 0x10000000ULL,
+                                    0x100000000ULL, 0x1000000ULL, park);
 }
 
 /*
@@ -195,6 +173,8 @@ static void salvage_initfs_module(uint8_t *mb) {
 
                         uint64_t sz = (uint64_t)me - (uint64_t)ms;
                         const uint8_t *src = (const uint8_t *)(uintptr_t)ms;
+                        if (sz < 4)
+                                panic_msg("KZIP: initfs too small");
                         boot_line("KZIP: initfs module @");
                         boot_hex32(ms);
                         boot_line(" size=");
@@ -205,50 +185,14 @@ static void salvage_initfs_module(uint8_t *mb) {
 
                         if (!looks_hsqs(src, (size_t)sz) && !looks_cpio_newc(src, (size_t)sz)) {
                                 boot_line("KZIP: BAD initfs magic at GRUB address\n");
-                                /* Last-ditch: scan high RAM for hsqs (2MiB steps). */
-                                uint64_t ram_top = mb2_identity_ram_top(mb, total_size);
-                                if (ram_top < (uint64_t)sz + (32ull << 20))
-                                        panic_msg("KZIP: initfs magic missing");
-                                uint64_t scan = (ram_top - (uint64_t)sz) & ~((uint64_t)0x1FFFFFu);
-                                int found = 0;
-                                for (int n = 0; n < 256 && scan >= (64ull << 20); n++) {
-                                        const uint8_t *c = (const uint8_t *)(uintptr_t)scan;
-                                        if (looks_hsqs(c, 4)) {
-                                                boot_line("KZIP: found hsqs @");
-                                                boot_hex32((uint32_t)scan);
-                                                boot_line("\n");
-                                                ms = (uint32_t)scan;
-                                                me = (uint32_t)(scan + sz);
-                                                src = c;
-                                                found = 1;
-                                                /* Rewrite tag start; keep size. */
-                                                mb[off + 8] = (uint8_t)(ms);
-                                                mb[off + 9] = (uint8_t)(ms >> 8);
-                                                mb[off + 10] = (uint8_t)(ms >> 16);
-                                                mb[off + 11] = (uint8_t)(ms >> 24);
-                                                mb[off + 12] = (uint8_t)(me);
-                                                mb[off + 13] = (uint8_t)(me >> 8);
-                                                mb[off + 14] = (uint8_t)(me >> 16);
-                                                mb[off + 15] = (uint8_t)(me >> 24);
-                                                break;
-                                        }
-                                        if (scan < (2ull << 20)) break;
-                                        scan -= (2ull << 20);
-                                }
-                                if (!found)
-                                        panic_msg("KZIP: initfs magic missing");
+                                panic_msg("KZIP: initfs magic missing");
                         }
 
-                        /* Park under top of RAM, clear of stub/decomp/MB2. */
-                        uint64_t ram_top = mb2_identity_ram_top(mb, total_size);
-                        if (ram_top < (uint64_t)sz + (64ull << 20))
-                                ram_top = 0x80000000ull; /* assume 2GiB if mmap missing */
-                        uint64_t park = (ram_top - (16ull << 20) - (uint64_t)sz) & ~((uint64_t)0x1FFFFFu);
-                        if (park < 0x10000000ull || park + sz > ram_top ||
-                            park + sz > 0x100000000ull) {
-                                boot_line("KZIP: park address too low\n");
-                                return;
-                        }
+                        uint64_t park;
+                        if (kzip_find_initfs_park(mb, off, sz,
+                                                  (uint64_t)(uintptr_t)_end,
+                                                  &park) != 0)
+                                panic_msg("KZIP: no safe initfs parking range");
                         if ((uint64_t)ms != park) {
                                 boot_line("KZIP: parking initfs -> ");
                                 boot_hex32((uint32_t)park);
@@ -398,7 +342,7 @@ static void vga_puts(const char *s) {
 }
 
 static void boot_line(const char *s) {
-        vga_puts(s);
+        if (legacy_vga_enabled) vga_puts(s);
 }
 
 static int is_elf64_image(const uint8_t *p, size_t n) {
@@ -625,7 +569,7 @@ void decompress_kernel(uint64_t multiboot_magic, uint64_t multiboot_info) {
         uint64_t entry = 0;
         uint64_t preserved_multiboot_info = preserve_multiboot_info(multiboot_info);
 
-        vga_cursor_init();
+        if (legacy_vga_enabled) vga_cursor_init();
 
         /* Relocate/verify initfs BEFORE LZ4+ELF — payload load at 0x100000 must
          * not leave us reading kernel .text as a fake ramdisk head. */

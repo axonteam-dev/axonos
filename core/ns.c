@@ -143,6 +143,25 @@ static void mnt_get(struct mnt_namespace *n)
 		n->ns.refs++;
 }
 
+/* Caller holds g_ns_lock, as do all table writers. */
+static int mnt_copy_entries(struct mnt_namespace *to,
+                            const struct mnt_namespace *from)
+{
+	to->mount_count = from->mount_count;
+	memcpy(to->mounts, from->mounts, sizeof(to->mounts));
+	for (int i = 0; i < to->mount_count; i++) {
+		if (fs_mount_ref_attach(to->mounts[i].object) != 0) {
+			while (i-- > 0) {
+				fs_mount_ref_detach(to->mounts[i].object);
+				fs_mount_ref_put(to->mounts[i].object);
+			}
+			to->mount_count = 0;
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static void pid_get(struct pid_namespace *n)
 {
 	if (n && n != &g_init_pid)
@@ -193,8 +212,13 @@ static void mnt_put(struct mnt_namespace *n)
 {
 	if (!n || n == &g_init_mnt)
 		return;
-	if (--n->ns.refs <= 0)
+	if (--n->ns.refs <= 0) {
+		for (int i = 0; i < n->mount_count; i++) {
+			fs_mount_ref_detach(n->mounts[i].object);
+			fs_mount_ref_put(n->mounts[i].object);
+		}
 		kfree(n);
+	}
 }
 
 static void pid_put(struct pid_namespace *n)
@@ -443,8 +467,10 @@ static int ns_make_unique(struct nsproxy *ns, uint64_t flags)
 			return -1;
 		memset(m, 0, sizeof(*m));
 		ns_common_init(&m->ns, NS_TYPE_MNT);
-		m->mount_count = ns->mnt_ns->mount_count;
-		memcpy(m->mounts, ns->mnt_ns->mounts, sizeof(m->mounts));
+		if (mnt_copy_entries(m, ns->mnt_ns) != 0) {
+			kfree(m);
+			return -1;
+		}
 		mnt_put(ns->mnt_ns);
 		ns->mnt_ns = m;
 	}
@@ -933,6 +959,16 @@ struct ns_mount *ns_mnt_vec(int **countp)
 	return mnt_vec_of(ns_current_proc(), countp);
 }
 
+void ns_mount_table_lock(unsigned long *flags)
+{
+	acquire_irqsave(&g_ns_lock, flags);
+}
+
+void ns_mount_table_unlock(unsigned long flags)
+{
+	release_irqrestore(&g_ns_lock, flags);
+}
+
 struct ipc_namespace *ns_current_ipc(void)
 {
 	struct nsproxy *ns = ns_of(ns_current_proc());
@@ -1144,9 +1180,13 @@ int ns_show_mountinfo_for(process_t *p, char *buf, size_t cap)
 
 	if (!buf || cap == 0)
 		return 0;
+	unsigned long flags;
+	acquire_irqsave(&g_ns_lock, &flags);
 	vec = mnt_vec_of(p, &cnt);
-	if (!vec || !cnt)
+	if (!vec || !cnt) {
+		release_irqrestore(&g_ns_lock, flags);
 		return 0;
+	}
 	for (i = 0; i < *cnt; i++) {
 		struct ns_mount *m = &vec[i];
 		const char *drv;
@@ -1180,6 +1220,7 @@ int ns_show_mountinfo_for(process_t *p, char *buf, size_t cap)
 		if (wr > 0)
 			w += (size_t)wr;
 	}
+	release_irqrestore(&g_ns_lock, flags);
 	return (int)w;
 }
 

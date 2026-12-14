@@ -35,6 +35,9 @@ multiboot_magic_saved:
 global multiboot_info_saved
 multiboot_info_saved:
         resq 1
+global legacy_vga_enabled
+legacy_vga_enabled:
+        resd 1
 
 alignb 4096
 global page_table_l4
@@ -73,6 +76,8 @@ _start:
         mov dword [multiboot_magic_saved + 4], 0
         mov dword [multiboot_info_saved], ebx
         mov dword [multiboot_info_saved + 4], 0
+        call mb2_legacy_vga_allowed
+        mov [legacy_vga_enabled], eax
 
         ; Note (Linux head_64.S clear_bss analog): the stub has no BSS data of
         ; its own that requires clearing — the multiboot vault above is written
@@ -301,6 +306,8 @@ error:
         hlt
 
 print_vga: ; takes string in edi
+        cmp dword [legacy_vga_enabled], 0
+        je .done
         mov esi, 0xb8000
         mov edx, 0
         mov cl, 0x07
@@ -315,6 +322,78 @@ print_vga: ; takes string in edi
         inc edi
         jmp .loop
 .done:
+        ret
+
+; EAX = MB2 magic, EBX = 32-bit info address; returns EAX = 1 only
+; for a structurally complete MB2 list with no EFI information tags.
+; Unknown/malformed handoffs fail closed. The MB2 pointer itself must be
+; readable, as required by the loader contract.
+mb2_legacy_vga_allowed:
+        cmp eax, 0x36d76289
+        jne .no
+        test ebx, ebx
+        jz .no
+        test ebx, 7
+        jnz .no
+        cmp ebx, 0xfffffff7
+        ja .no
+        mov ecx, [ebx]
+        cmp ecx, 16
+        jb .no
+        cmp ecx, 0x200000
+        ja .no
+        test ecx, 7
+        jnz .no
+        cmp dword [ebx + 4], 0
+        jne .no
+        add ecx, ebx
+        jc .no
+        lea edx, [ebx + 8]
+.next:
+        mov eax, ecx
+        sub eax, edx
+        cmp eax, 8
+        jb .no
+        mov ebx, [edx]
+        mov eax, [edx + 4]
+        cmp eax, 8
+        jb .no
+        push ecx
+        sub ecx, edx
+        cmp eax, ecx
+        pop ecx
+        ja .no
+        test ebx, ebx
+        jz .end
+        ; EFI32/64 system tables, EFI memory map, boot-services and
+        ; EFI32/64 image handles (MB2 info types 11, 12, 17..20).
+        cmp ebx, 11
+        je .no
+        cmp ebx, 12
+        je .no
+        cmp ebx, 17
+        jb .advance
+        cmp ebx, 20
+        jbe .no
+.advance:
+        add eax, 7
+        jc .no
+        and eax, -8
+        add edx, eax
+        jc .no
+        cmp edx, ecx
+        jbe .next
+        jmp .no
+.end:
+        cmp eax, 8
+        jne .no
+        add edx, 8
+        cmp edx, ecx
+        jne .no
+        mov eax, 1
+        ret
+.no:
+        xor eax, eax
         ret
 section .rodata
 
@@ -408,6 +487,8 @@ after_paging_msg: db "", 0
 section .text
 bits 64
 print_vga64:
+    cmp dword [rel legacy_vga_enabled], 0
+    je .disabled
     ; rdi -> RIP-relative pointer to NUL-terminated string
     push rax
     push rbx
@@ -416,20 +497,21 @@ print_vga64:
     push rsi
     mov rsi, 0xb8000
     xor rcx, rcx
-loop:
+.loop:
     mov al, byte [rdi + rcx]
     test al, al
-    jz done
+    jz .done
     mov byte [rsi + rcx*2], al
     mov byte [rsi + rcx*2 + 1], 0x07
     inc rcx
-    jmp loop
-done:
+    jmp .loop
+.done:
     pop rsi
     pop rdx
     pop rcx
     pop rbx
     pop rax
+.disabled:
     ret
 
 section .note.GNU-stack noalloc

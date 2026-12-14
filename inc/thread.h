@@ -325,10 +325,15 @@ thread_t* thread_find_child_of(int parent_tid);
 
 // per-thread fd helpers
 int thread_fd_alloc(struct fs_file *file); /* returns fd or -1 */
+int thread_fd_alloc_cloexec(struct fs_file *file);
 int thread_fd_close(int fd);
 /* Close in the explicitly resolved syscall task, not a stale current_user. */
 int thread_fd_close_for(thread_t *cur, int fd);
+int thread_fd_close_cloexec_for(thread_t *cur, int fd);
+/* Returned file carries a VFS reference; release with fs_file_free(). */
+struct fs_file *thread_fd_take_ref(thread_t *cur, int fd);
 int thread_fd_dup(int oldfd);
+int thread_fd_dup_min(thread_t *cur, int oldfd, int minfd, int cloexec);
 int thread_fd_dup2(int oldfd, int newfd);
 int thread_fd_isatty(int fd);
 

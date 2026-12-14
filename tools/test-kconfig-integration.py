@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory(prefix="axon-kconfig-test-") as tmp:
     result = subprocess.run([sys.executable, str(root / "scripts/kconfig.py"),
                              "olddefconfig", str(missing), str(bad), str(conf), str(mconf)],
                             cwd=root, env=env, capture_output=True, text=True)
-    assert result.returncode and "modules are not implemented" in result.stderr
+    assert result.returncode and "unsupported FAT32_SUPPORT=m" in result.stderr
     assert not missing.exists()
 
     # Explicit invalid dependency must not be converted silently.
@@ -102,5 +102,17 @@ with tempfile.TemporaryDirectory(prefix="axon-kconfig-test-") as tmp:
     result = subprocess.run([sys.executable, str(root / "scripts/genconfig.py"),
                              "--kconfig", str(bad), str(tmp / "bad-out")],
                             cwd=root, env=env, capture_output=True, text=True)
-    assert result.returncode and "loadable modules are not implemented" in result.stderr
+    assert result.returncode and "has no loadable-module target" in result.stderr
+    # Autofs has a real module-registration target; never translate m to y.
+    module = tmp / "module.cfg"
+    module.write_text("MODULES=y\nAUTOFS_PROTOCOL=y\nAUTOFS_CONTROL_DEVICE=y\nAUTOFS_FS=m\n")
+    module_config = tmp / "module-build/.config"
+    subprocess.run([sys.executable, str(root / "scripts/kconfig.py"), "olddefconfig",
+                    str(module_config), str(module), str(conf), str(mconf)],
+                   cwd=root, env=env, check=True)
+    assert "CONFIG_AUTOFS_FS=m" in module_config.read_text()
+    subprocess.run([sys.executable, str(root / "scripts/genconfig.py"), "--kconfig",
+                    str(module_config), str(tmp / "module-out")], check=True)
+    header = (tmp / "module-out/generated/autoconf.h").read_text()
+    assert "#define AUTOFS_FS_MODULE 1" in header and "#define AUTOFS_FS 1" not in header
 print("PASS: Kconfig imports legacy options and protects existing configuration")

@@ -1,4 +1,4 @@
-/* Shared nodename / domainname for uname(2), gethostname(2), /proc/sys/kernel/*. */
+/* Shared nodename / domainname for uname(2), gethostname(2) and proc sysctl. */
 #pragma once
 
 #include <stddef.h>

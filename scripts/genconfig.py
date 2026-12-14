@@ -32,16 +32,19 @@ def generate(config, output, kconfig=False):
                     raise ValueError(f"{config}:{number}: expected CONFIG_ symbol")
                 key = key[7:]
             value = entry[2].strip()
-            if kconfig and value == "m":
-                raise ValueError(f"{config}:{number}: loadable modules are not implemented")
+            if value == "m" and key != "AUTOFS_FS":
+                raise ValueError(f"{config}:{number}: {key} has no loadable-module target")
             values[key] = value
-    conf = ["# Generated; do not edit", "# m is linked in until modules exist"]
+    conf = ["# Generated; do not edit"]
     header = ["/* Generated; do not edit */", "#pragma once"]
     for key, value in values.items():
         conf.append(f"# {key} is not set" if value == "n" else f"{key}={value}")
         if value == "n":
             continue
-        if value in ("y", "m"):
+        if value == "m":
+            header.append(f"#define {key}_MODULE 1")
+            continue
+        if value == "y":
             literal = "1"
         elif re.fullmatch(r"[0-9]+|0[xX][0-9a-fA-F]+", value):
             literal = value

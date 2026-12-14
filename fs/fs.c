@@ -56,6 +56,17 @@ static int *fs_current_mount_count(void)
 static struct fs_driver *g_drivers[MAX_FS_DRIVERS];
 static int g_drivers_count = 0;
 static spinlock_t file_limit_lock;
+/* 0 is reserved for an unset handle. Linux new_encode_dev(0, minor). */
+static uint32_t next_mount_minor = 2;
+
+static uint64_t fs_new_mount_device(void) {
+        uint32_t minor = __atomic_load_n(&next_mount_minor, __ATOMIC_RELAXED);
+        do {
+                if (minor >= (1u << 20)) return 0;
+        } while (!__atomic_compare_exchange_n(&next_mount_minor, &minor, minor + 1,
+                                               1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        return (uint64_t)((minor & 0xffu) | ((minor & ~0xffu) << 12));
+}
 static uint64_t file_limit_max = 65536;
 static uint64_t file_limit_count;
 static uint32_t nr_open_limit = PROCESS_MAX_FD;
@@ -179,10 +190,14 @@ static void fs_file_unaccount(struct fs_file *file) {
         release_irqrestore(&file_limit_lock, flags);
 }
 int fs_mount_count(void) {
-        return g_mount_count;
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int count = g_mount_count;
+        ns_mount_table_unlock(flags);
+        return count;
 }
 
-int fs_mount_get(int index, char *out_path, size_t out_path_len, char *out_fs_name, size_t out_fs_name_len) {
+static int fs_mount_get_locked(int index, char *out_path, size_t out_path_len, char *out_fs_name, size_t out_fs_name_len) {
         if (index < 0 || index >= g_mount_count) return -1;
         if (!out_path || out_path_len == 0 || !out_fs_name || out_fs_name_len == 0) return -1;
 
@@ -202,7 +217,15 @@ int fs_mount_get(int index, char *out_path, size_t out_path_len, char *out_fs_na
         return 0;
 }
 
-int fs_mount_get_source(int index, char *out_source, size_t out_source_len) {
+int fs_mount_get(int index, char *out_path, size_t out_path_len, char *out_fs_name, size_t out_fs_name_len) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int result = fs_mount_get_locked(index, out_path, out_path_len, out_fs_name, out_fs_name_len);
+        ns_mount_table_unlock(flags);
+        return result;
+}
+
+static int fs_mount_get_source_locked(int index, char *out_source, size_t out_source_len) {
         if (index < 0 || index >= g_mount_count || !out_source || out_source_len == 0)
                 return -1;
         struct mount_entry *m = &g_mounts[index];
@@ -217,11 +240,19 @@ int fs_mount_get_source(int index, char *out_source, size_t out_source_len) {
         return 0;
 }
 
-int fs_mount_set_source(const char *path, const char *source) {
+int fs_mount_get_source(int index, char *out_source, size_t out_source_len) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int result = fs_mount_get_source_locked(index, out_source, out_source_len);
+        ns_mount_table_unlock(flags);
+        return result;
+}
+
+static int fs_mount_set_source_locked(const char *path, const char *source) {
         if (!path || !source || !source[0] ||
             strlen(source) >= sizeof(g_mounts[0].source))
                 return -1;
-        for (int i = 0; i < g_mount_count; i++) {
+        for (int i = g_mount_count - 1; i >= 0; i--) {
                 struct mount_entry *m = &g_mounts[i];
                 if (!m->driver || strcmp(m->path, path) != 0)
                         continue;
@@ -232,7 +263,15 @@ int fs_mount_set_source(const char *path, const char *source) {
         return -1;
 }
 
-uint64_t fs_mount_flags(const char *path) {
+int fs_mount_set_source(const char *path, const char *source) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int result = fs_mount_set_source_locked(path, source);
+        ns_mount_table_unlock(flags);
+        return result;
+}
+
+static uint64_t fs_mount_flags_locked(const char *path) {
         if (!path || path[0] != '/') return 0;
         size_t path_len = strlen(path);
         int best = -1;
@@ -245,7 +284,7 @@ uint64_t fs_mount_flags(const char *path) {
                         continue;
                 if (len > 1 && path[len] != '\0' && path[len] != '/')
                         continue;
-                if (best < 0 || len > best_len) {
+                if (best < 0 || len >= best_len) {
                         best = i;
                         best_len = len;
                 }
@@ -253,11 +292,19 @@ uint64_t fs_mount_flags(const char *path) {
         return best < 0 ? 0 : g_mounts[best].flags;
 }
 
-int fs_mount_set_flags(const char *path, uint64_t flags) {
+uint64_t fs_mount_flags(const char *path) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        uint64_t result = fs_mount_flags_locked(path);
+        ns_mount_table_unlock(flags);
+        return result;
+}
+
+static int fs_mount_set_flags_locked(const char *path, uint64_t flags) {
         if (!path || path[0] != '/') return -1;
         size_t len = strlen(path);
         while (len > 1 && path[len - 1] == '/') len--;
-        for (int i = 0; i < g_mount_count; i++) {
+        for (int i = g_mount_count - 1; i >= 0; i--) {
                 struct mount_entry *m = &g_mounts[i];
                 if (!m->driver || m->path_len != len || memcmp(path, m->path, len) != 0)
                         continue;
@@ -281,8 +328,16 @@ int fs_mount_set_flags(const char *path, uint64_t flags) {
         return -1;
 }
 
-int fs_mount_update_flags(const char *path, uint64_t set, uint64_t clear,
-                          int recursive) {
+int fs_mount_set_flags(const char *path, uint64_t flags) {
+        unsigned long irqflags;
+        ns_mount_table_lock(&irqflags);
+        int result = fs_mount_set_flags_locked(path, flags);
+        ns_mount_table_unlock(irqflags);
+        return result;
+}
+
+static int fs_mount_update_flags_locked(const char *path, uint64_t set, uint64_t clear,
+                           int recursive) {
         if (!path || path[0] != '/' || (set & clear)) return -1;
         size_t len = strlen(path);
         while (len > 1 && path[len - 1] == '/') len--;
@@ -291,6 +346,15 @@ int fs_mount_update_flags(const char *path, uint64_t set, uint64_t clear,
         for (int i = 0; i < g_mount_count; i++) {
                 struct mount_entry *m = &g_mounts[i];
                 if (!m->driver) continue;
+                /* Covered layers at the same mountpoint are not affected. */
+                int covered = 0;
+                for (int j = i + 1; j < g_mount_count; j++)
+                        if (g_mounts[j].driver && g_mounts[j].path_len == m->path_len &&
+                            memcmp(g_mounts[j].path, m->path, m->path_len) == 0) {
+                                covered = 1;
+                                break;
+                        }
+                if (covered) continue;
                 int match = m->path_len == len && memcmp(path, m->path, len) == 0;
                 if (match) exact = 1;
                 if (!match && recursive && len > 0 &&
@@ -315,7 +379,7 @@ int fs_mount_update_flags(const char *path, uint64_t set, uint64_t clear,
                             strncmp(path, m->path, ml) != 0 ||
                             (ml > 1 && len > ml && path[ml] != '/'))
                                 continue;
-                        if (best < 0 || ml > best_len) {
+                        if (best < 0 || ml >= best_len) {
                                 best = i;
                                 best_len = ml;
                         }
@@ -328,6 +392,15 @@ int fs_mount_update_flags(const char *path, uint64_t set, uint64_t clear,
         return changed ? 0 : -1;
 }
 
+int fs_mount_update_flags(const char *path, uint64_t set, uint64_t clear,
+                          int recursive) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int result = fs_mount_update_flags_locked(path, set, clear, recursive);
+        ns_mount_table_unlock(flags);
+        return result;
+}
+
 int fs_mount_is_readonly(const char *path)
 {
         return !!(fs_mount_flags(path) & FS_MOUNT_RDONLY);
@@ -336,7 +409,7 @@ int fs_mount_is_readonly(const char *path)
 /* Translate a directory/file bind mount to its source path. Keep the logical
  * target separately in fs_file->path so /proc and unmount semantics stay
  * namespace-local. */
-static int fs_translate_mount_path(const char *path, char *out, size_t out_cap)
+static int fs_translate_mount_path_locked(const char *path, char *out, size_t out_cap)
 {
         if (!path || !out || out_cap == 0)
                 return -1;
@@ -348,19 +421,19 @@ static int fs_translate_mount_path(const char *path, char *out, size_t out_cap)
         for (int i = 0; i < g_mount_count; i++) {
                 struct mount_entry *m = &g_mounts[i];
                 size_t ml = m->path_len;
-                if (!m->driver || !m->bind_source[0] || ml > len ||
+                if (!m->driver || ml > len ||
                     strncmp(path, m->path, ml) != 0)
                         continue;
-                if (!m->bind_directory && len != ml)
+                if (m->bind_source[0] && !m->bind_directory && len != ml)
                         continue;
-                if (m->bind_directory && ml > 1 && path[ml] != '\0' && path[ml] != '/')
+                if (ml > 1 && path[ml] != '\0' && path[ml] != '/')
                         continue;
-                if (best < 0 || ml > best_len) {
+                if (best < 0 || ml >= best_len) {
                         best = i;
                         best_len = ml;
                 }
         }
-        if (best < 0) {
+        if (best < 0 || !g_mounts[best].bind_source[0]) {
                 memcpy(out, path, len + 1);
                 return 0;
         }
@@ -376,6 +449,15 @@ static int fs_translate_mount_path(const char *path, char *out, size_t out_cap)
         return 0;
 }
 
+static int fs_translate_mount_path(const char *path, char *out, size_t out_cap)
+{
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int result = fs_translate_mount_path_locked(path, out, out_cap);
+        ns_mount_table_unlock(flags);
+        return result;
+}
+
 static int fs_private_source_denied(const char *path)
 {
         /* Service tempfs backing paths are never an ABI. The mount translator
@@ -383,7 +465,7 @@ static int fs_private_source_denied(const char *path)
         return fs_path_is_private_mount_backing(path);
 }
 
-int fs_get_mount_children(const char *dir_path, char names[][64], int max_count) {
+static int fs_get_mount_children_locked(const char *dir_path, char names[][64], int max_count) {
         if (!dir_path || !names || max_count <= 0) return 0;
 
         /* normalize dir_path into a small fixed buffer */
@@ -452,6 +534,14 @@ int fs_get_mount_children(const char *dir_path, char names[][64], int max_count)
         return out;
 }
 
+int fs_get_mount_children(const char *dir_path, char names[][64], int max_count) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int result = fs_get_mount_children_locked(dir_path, names, max_count);
+        ns_mount_table_unlock(flags);
+        return result;
+}
+
 static void fs_ensure_ramfs_mountpoint_dir(const char *path) {
         if (!path || path[0] != '/') return;
         char tmp[64];
@@ -497,7 +587,7 @@ static int fs_mount_covers_path(const char *path, size_t path_len,
         return path[mp_len] == '\0' || path[mp_len] == '/';
 }
 
-static struct fs_driver *fs_match_mount(const char *path) {
+static struct fs_driver *fs_match_mount_locked(const char *path) {
         if (!path) return NULL;
         size_t path_len = strlen(path);
         struct fs_driver *best = NULL;
@@ -507,7 +597,7 @@ static struct fs_driver *fs_match_mount(const char *path) {
                 if (!m->driver) continue;
                 if (!fs_mount_covers_path(path, path_len, m->path, m->path_len))
                         continue;
-                if (m->path_len > best_len) {
+                if (m->path_len >= best_len) {
                         best = m->driver;
                         best_len = m->path_len;
                 }
@@ -515,17 +605,25 @@ static struct fs_driver *fs_match_mount(const char *path) {
         return best;
 }
 
+static struct fs_driver *fs_match_mount(const char *path) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        struct fs_driver *driver = fs_match_mount_locked(path);
+        ns_mount_table_unlock(flags);
+        return driver;
+}
+
 /* Public wrapper to get mounted driver for a given path */
 struct fs_driver *fs_get_mount_driver(const char *path) {
         return fs_match_mount(path);
 }
 
-struct fs_driver *fs_get_mount_driver_exact(const char *path) {
+static struct fs_driver *fs_get_mount_driver_exact_locked(const char *path) {
         if (!path) return NULL;
         size_t len = strlen(path);
         while (len > 1 && path[len - 1] == '/')
                 len--;
-        for (int i = 0; i < g_mount_count; i++) {
+        for (int i = g_mount_count - 1; i >= 0; i--) {
                 struct mount_entry *m = &g_mounts[i];
                 if (!m->driver) continue;
                 if (m->path_len != len) continue;
@@ -535,7 +633,15 @@ struct fs_driver *fs_get_mount_driver_exact(const char *path) {
         return NULL;
 }
 
-int fs_get_mount_index(const char *path) {
+struct fs_driver *fs_get_mount_driver_exact(const char *path) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        struct fs_driver *driver = fs_get_mount_driver_exact_locked(path);
+        ns_mount_table_unlock(flags);
+        return driver;
+}
+
+static int fs_get_mount_index_locked(const char *path) {
         if (!path) return -1;
         size_t path_len = strlen(path);
         size_t best_len = 0;
@@ -545,12 +651,64 @@ int fs_get_mount_index(const char *path) {
                 if (!m->driver) continue;
                 if (!fs_mount_covers_path(path, path_len, m->path, m->path_len))
                         continue;
-                if (m->path_len > best_len) {
+                if (m->path_len >= best_len) {
                         best_len = m->path_len;
                         best = i;
                 }
         }
         return best;
+}
+
+int fs_get_mount_index(const char *path) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int index = fs_get_mount_index_locked(path);
+        ns_mount_table_unlock(flags);
+        return index;
+}
+
+uint64_t fs_get_mount_device(const char *path) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int index = fs_get_mount_index_locked(path);
+        uint64_t device = index >= 0 ? g_mounts[index].device : 0;
+        ns_mount_table_unlock(flags);
+        return device;
+}
+
+struct fs_mount_ref *fs_get_mount_ref(const char *path, uint64_t *device) {
+        unsigned long flags;
+        struct fs_mount_ref *ref = NULL;
+        if (device) *device = 0;
+        ns_mount_table_lock(&flags);
+        int index = fs_get_mount_index_locked(path);
+        if (index >= 0) {
+                ref = g_mounts[index].object;
+                if (ref && fs_mount_ref_get(ref) != 0) ref = NULL;
+                if (ref && device) *device = g_mounts[index].device;
+        }
+        ns_mount_table_unlock(flags);
+        return ref;
+}
+
+struct fs_mount_ref *fs_get_mount_ref_by_device(const char *path, uint64_t device) {
+        if (!path || !device) return NULL;
+        size_t len = strlen(path);
+        while (len > 1 && path[len - 1] == '/') len--;
+        unsigned long flags;
+        struct fs_mount_ref *ref = NULL;
+        ns_mount_table_lock(&flags);
+        for (int i = g_mount_count - 1; i >= 0; i--) {
+                struct mount_entry *m = &g_mounts[i];
+                if (m->driver && m->object && m->device == device &&
+                    m->path_len == len && memcmp(m->path, path, len) == 0) {
+                        if (fs_mount_ref_get(m->object) == 0)
+                                ref = m->object;
+                        break;
+                }
+        }
+        ns_mount_table_unlock(flags);
+        return ref;
 }
 
 /* helper: returns true if file is associated with driver 'drv'.
@@ -590,7 +748,7 @@ int fs_open_truncate_is_noop(const struct fs_file *file) {
         return 0;
 }
 
-int fs_get_mount_path(const struct fs_driver *drv, char *out, size_t outlen) {
+static int fs_get_mount_path_locked(const struct fs_driver *drv, char *out, size_t outlen) {
         if (!drv || !out || outlen == 0) return -1;
         for (int i = 0; i < g_mount_count; i++) {
                 if (g_mounts[i].driver == drv) {
@@ -604,9 +762,17 @@ int fs_get_mount_path(const struct fs_driver *drv, char *out, size_t outlen) {
         return -1;
 }
 
+int fs_get_mount_path(const struct fs_driver *drv, char *out, size_t outlen) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int result = fs_get_mount_path_locked(drv, out, outlen);
+        ns_mount_table_unlock(flags);
+        return result;
+}
+
 /* Return the mount prefix that best matches the provided path (longest match).
    Writes prefix into out (null-terminated). Returns 0 on success, -1 if none. */
-int fs_get_matching_mount_prefix(const char *path, char *out, size_t outlen) {
+static int fs_get_matching_mount_prefix_locked(const char *path, char *out, size_t outlen) {
         if (!path || !out || outlen == 0) return -1;
         size_t path_len = strlen(path);
         size_t best_len = 0;
@@ -626,6 +792,14 @@ int fs_get_matching_mount_prefix(const char *path, char *out, size_t outlen) {
         memcpy(out, best, best_len);
         out[best_len] = '\0';
         return 0;
+}
+
+int fs_get_matching_mount_prefix(const char *path, char *out, size_t outlen) {
+        unsigned long flags;
+        ns_mount_table_lock(&flags);
+        int result = fs_get_matching_mount_prefix_locked(path, out, outlen);
+        ns_mount_table_unlock(flags);
+        return result;
 }
 
 int fs_register_driver(struct fs_driver *drv) {
@@ -650,36 +824,53 @@ int fs_unregister_driver(struct fs_driver *drv) {
         return -1;
 }
 
-int fs_mount(const char *path, struct fs_driver *drv) {
-        if (!path || !drv) return -1;
+int fs_mount_with_ref(const char *path, struct fs_driver *drv, struct fs_mount_ref *ref) {
+        if (!path || !drv || (ref && !ref->release)) return -1;
         size_t len = strlen(path);
         if (len == 0 || len >= sizeof(g_mounts[0].path)) return -1;
-        /* A second mount of the same filesystem covers the first one. Keep its
-         * depth so unmounting the new layer does not remove the original mount. */
-        for (int i = 0; i < g_mount_count; i++) {
-                if (g_mounts[i].path_len == len && strcmp(g_mounts[i].path, path) == 0) {
-                        if (g_mounts[i].driver == drv && !g_mounts[i].bind_source[0] &&
-                            g_mounts[i].refs != UINT32_MAX) {
-                                g_mounts[i].refs++;
-                                return 0;
-                        }
-                        return -1; /* busy: something else already mounted here */
-                }
-        }
-        if (g_mount_count >= MAX_FS_MOUNTS) return -1;
-
-        // Make mountpoint visible in ramfs directory listings
+        /* Directory creation can call into VFS; do not hold the namespace lock. */
         fs_ensure_ramfs_mountpoint_dir(path);
+        uint64_t device = fs_new_mount_device();
+        if (!device) return -1;
+        unsigned long lock_flags;
+        ns_mount_table_lock(&lock_flags);
+        /* A flat namespace table cannot represent hidden descendant trees.
+         * Refuse an overmount of an existing mount with descendants. */
+        int existing = 0;
+        for (int i = 0; i < g_mount_count; i++) {
+                if (g_mounts[i].driver && g_mounts[i].path_len == len &&
+                    strcmp(g_mounts[i].path, path) == 0)
+                        existing = 1;
+        }
+        if (existing)
+                for (int i = 0; i < g_mount_count; i++)
+                        if (g_mounts[i].driver && g_mounts[i].path_len > len &&
+                            strncmp(g_mounts[i].path, path, len) == 0 &&
+                            (len == 1 || g_mounts[i].path[len] == '/'))
+                                goto fail;
+        if (g_mount_count >= MAX_FS_MOUNTS) goto fail;
+        if (fs_mount_ref_attach(ref) != 0) goto fail;
+
         strcpy(g_mounts[g_mount_count].path, path);
         g_mounts[g_mount_count].path_len = len;
         g_mounts[g_mount_count].driver = drv;
         g_mounts[g_mount_count].refs = 1;
+        g_mounts[g_mount_count].device = device;
+        g_mounts[g_mount_count].object = ref;
         g_mounts[g_mount_count].flags = 0;
         g_mounts[g_mount_count].bind_directory = 0;
         g_mounts[g_mount_count].bind_source[0] = '\0';
         g_mounts[g_mount_count].source[0] = '\0';
         g_mount_count++;
+        ns_mount_table_unlock(lock_flags);
         return 0;
+fail:
+        ns_mount_table_unlock(lock_flags);
+        return -1;
+}
+
+int fs_mount(const char *path, struct fs_driver *drv) {
+        return fs_mount_with_ref(path, drv, NULL);
 }
 
 int fs_bind_mount_file(const char *source, const char *target) {
@@ -692,7 +883,7 @@ int fs_bind_mount_file(const char *source, const char *target) {
         struct fs_driver *existing = fs_get_mount_driver_exact(target);
         if (same_path && existing)
                 return 0; /* bind/remount an already-mounted path, e.g. / */
-        if (g_mount_count >= MAX_FS_MOUNTS || existing)
+        if (existing)
                 return -1;
         if (fs_private_source_denied(source)) return -1;
 
@@ -716,9 +907,25 @@ int fs_bind_mount_file(const char *source, const char *target) {
         struct fs_driver *drv = fs_get_mount_driver(source);
         if (!drv)
                 return -1;
+        uint64_t device = fs_new_mount_device();
+        if (!device) return -1;
+        unsigned long lock_flags;
+        ns_mount_table_lock(&lock_flags);
+        if (g_mount_count >= MAX_FS_MOUNTS || fs_get_mount_driver_exact_locked(target) ||
+            fs_match_mount_locked(source) != drv) {
+                ns_mount_table_unlock(lock_flags);
+                return -1;
+        }
+        int source_mount = fs_get_mount_index_locked(source);
+        if (source_mount >= 0 && g_mounts[source_mount].object) {
+                ns_mount_table_unlock(lock_flags);
+                return -1; /* bind of a managed mount needs independent pinning */
+        }
         for (int i = 0; i < g_mount_count; i++) {
-                if (g_mounts[i].bind_source[0] && strcmp(g_mounts[i].path, source) == 0)
+                if (g_mounts[i].bind_source[0] && strcmp(g_mounts[i].path, source) == 0) {
+                        ns_mount_table_unlock(lock_flags);
                         return -1; /* avoid recursive bind resolution */
+                }
         }
 
         struct mount_entry *m = &g_mounts[g_mount_count++];
@@ -726,11 +933,14 @@ int fs_bind_mount_file(const char *source, const char *target) {
         m->path_len = strlen(target);
         m->driver = drv;
         m->refs = 1;
+        m->device = device;
+        m->object = NULL;
         m->flags = source_flags;
         m->bind_directory = src_type == S_IFDIR;
         strcpy(m->bind_source, source);
         strncpy(m->source, source, sizeof(m->source) - 1);
         m->source[sizeof(m->source) - 1] = '\0';
+        ns_mount_table_unlock(lock_flags);
         return 0;
 }
 
@@ -739,7 +949,7 @@ int fs_bind_mount_dir(const char *source, const char *target, uint64_t flags)
         struct stat src, dst;
         if (!source || !target || strlen(source) >= sizeof(g_mounts[0].bind_source) ||
             strlen(target) >= sizeof(g_mounts[0].path) ||
-            g_mount_count >= MAX_FS_MOUNTS || fs_get_mount_driver_exact(target))
+            fs_get_mount_driver_exact(target))
                 return -1;
         if (fs_private_source_denied(source)) return -1;
         if (vfs_stat(source, &src) != 0 || vfs_stat(target, &dst) != 0 ||
@@ -758,17 +968,34 @@ int fs_bind_mount_dir(const char *source, const char *target, uint64_t flags)
             (source[strlen(target)] == '/' || source[strlen(target)] == '\0'))
                 return -1; /* prohibit direct recursive bind trees */
         fs_ensure_ramfs_mountpoint_dir(target);
+        uint64_t device = fs_new_mount_device();
+        if (!device) return -1;
+        unsigned long lock_flags;
+        ns_mount_table_lock(&lock_flags);
+        if (g_mount_count >= MAX_FS_MOUNTS || fs_get_mount_driver_exact_locked(target) ||
+            fs_match_mount_locked(source) != drv) {
+                ns_mount_table_unlock(lock_flags);
+                return -1;
+        }
+        int source_mount = fs_get_mount_index_locked(source);
+        if (source_mount >= 0 && g_mounts[source_mount].object) {
+                ns_mount_table_unlock(lock_flags);
+                return -1;
+        }
         struct mount_entry *m = &g_mounts[g_mount_count++];
         memset(m, 0, sizeof(*m));
         strcpy(m->path, target);
         m->path_len = strlen(target);
         m->driver = drv;
         m->refs = 1;
+        m->device = device;
+        m->object = NULL;
         m->flags = source_flags | flags;
         m->bind_directory = 1;
         strcpy(m->bind_source, source);
         strncpy(m->source, source, sizeof(m->source) - 1);
         m->source[sizeof(m->source) - 1] = '\0';
+        ns_mount_table_unlock(lock_flags);
         return 0;
 }
 
@@ -785,6 +1012,8 @@ int fs_mount_move(const char *source, const char *target)
         struct stat src, dst;
         size_t src_len, dst_len;
         int source_found = 0;
+        struct fs_mount_ref *removed[MAX_FS_MOUNTS];
+        int removed_count = 0;
 
         if (!source || !target || source[0] != '/' || target[0] != '/' ||
             strcmp(source, target) == 0 || strcmp(source, "/") == 0 ||
@@ -803,6 +1032,8 @@ int fs_mount_move(const char *source, const char *target)
             (dst.st_mode & 0170000u) != S_IFDIR)
                 return -1;
 
+        unsigned long lock_flags;
+        ns_mount_table_lock(&lock_flags);
         for (int i = 0; i < g_mount_count; i++) {
                 struct mount_entry *m = &g_mounts[i];
                 if (!m->driver) continue;
@@ -811,11 +1042,25 @@ int fs_mount_move(const char *source, const char *target)
                         continue;
                 size_t suffix_len = ml - src_len;
                 if (dst_len + suffix_len >= sizeof(m->path))
-                        return -1;
+                        goto fail;
                 if (ml == src_len) source_found = 1;
         }
         if (!source_found)
-                return -1; /* MS_MOVE source must be a mountpoint */
+                goto fail; /* MS_MOVE source must be a mountpoint */
+
+        /* Moving a stack needs mount-tree identity, not just path renaming.
+         * Likewise, do not discard a stacked destination. */
+        for (int i = 0; i < g_mount_count; i++) {
+                struct mount_entry *m = &g_mounts[i];
+                if (!m->driver ||
+                    (!fs_mount_path_contains(source, src_len, m->path, m->path_len) &&
+                     !fs_mount_path_contains(target, dst_len, m->path, m->path_len)))
+                        continue;
+                for (int j = i + 1; j < g_mount_count; j++)
+                        if (g_mounts[j].driver && g_mounts[j].path_len == m->path_len &&
+                            memcmp(g_mounts[j].path, m->path, m->path_len) == 0)
+                                goto fail;
+        }
 
         /* Moving over a mounted target hides that target tree. The destination
          * tree is removed from this namespace table before source descendants
@@ -824,6 +1069,10 @@ int fs_mount_move(const char *source, const char *target)
                 struct mount_entry *m = &g_mounts[i];
                 if (m->driver && fs_mount_path_contains(target, dst_len,
                                                         m->path, m->path_len)) {
+                        if (m->object) {
+                                fs_mount_ref_detach(m->object);
+                                removed[removed_count++] = m->object;
+                        }
                         for (int j = i + 1; j < g_mount_count; j++)
                                 g_mounts[j - 1] = g_mounts[j];
                         g_mount_count--;
@@ -845,7 +1094,13 @@ int fs_mount_move(const char *source, const char *target)
                 memcpy(m->path, moved, dst_len + suffix_len + 1);
                 m->path_len = dst_len + suffix_len;
         }
+        ns_mount_table_unlock(lock_flags);
+        for (int i = 0; i < removed_count; i++)
+                fs_mount_ref_put(removed[i]);
         return 0;
+fail:
+        ns_mount_table_unlock(lock_flags);
+        return -1;
 }
 
 int fs_mount_private_tmpfs(const char *target, uint32_t mnt_ns, uint32_t serial,
@@ -870,27 +1125,55 @@ int fs_mount_private_tmpfs(const char *target, uint32_t mnt_ns, uint32_t serial,
                 (void)ramfs_remove(source);
                 return -1;
         }
-        struct fs_driver *driver = fs_get_mount_driver(source);
-        if (!driver || g_mount_count >= MAX_FS_MOUNTS || fs_get_mount_driver_exact(target)) {
+        fs_ensure_ramfs_mountpoint_dir(target);
+        uint64_t device = fs_new_mount_device();
+        if (!device) {
                 (void)ramfs_remove(source);
                 return -1;
         }
-        fs_ensure_ramfs_mountpoint_dir(target);
+        unsigned long lock_flags;
+        ns_mount_table_lock(&lock_flags);
+        struct fs_driver *driver = fs_match_mount_locked(source);
+        struct fs_driver *covered = fs_get_mount_driver_exact_locked(target);
+        int source_mount = fs_get_mount_index_locked(source);
+        if (!driver || g_mount_count >= MAX_FS_MOUNTS ||
+            (source_mount >= 0 && g_mounts[source_mount].object) ||
+            (covered && (!covered->ops || !covered->ops->name ||
+                         strcmp(covered->ops->name, "autofs") != 0))) {
+                goto fail;
+        }
+        /* As in fs_mount(), a flat mount table cannot hide descendants. */
+        if (covered) {
+                size_t len = strlen(target);
+                for (int i = 0; i < g_mount_count; i++) {
+                        struct mount_entry *m = &g_mounts[i];
+                        if (m->driver && m->path_len > len &&
+                            strncmp(m->path, target, len) == 0 &&
+                            (len == 1 || m->path[len] == '/')) {
+                                goto fail;
+                        }
+                }
+        }
         struct mount_entry *m = &g_mounts[g_mount_count++];
         memset(m, 0, sizeof(*m));
         strcpy(m->path, target);
         m->path_len = strlen(target);
         m->driver = driver;
         m->refs = 1;
+        m->device = device;
         m->bind_directory = 1;
         if (strlen(source) >= sizeof(m->bind_source)) {
                 g_mount_count--;
-                (void)ramfs_remove(source);
-                return -1;
+                goto fail;
         }
         strcpy(m->bind_source, source);
         strcpy(m->source, "tmpfs");
+        ns_mount_table_unlock(lock_flags);
         return 0;
+fail:
+        ns_mount_table_unlock(lock_flags);
+        (void)ramfs_remove(source);
+        return -1;
 }
 
 int fs_mkdir(const char *path) {
@@ -941,12 +1224,32 @@ int fs_mkdir(const char *path) {
 
 int fs_unmount(const char *path) {
         if (!path) return -1;
-        for (int i = 0; i < g_mount_count; i++) {
+        unsigned long lock_flags;
+        ns_mount_table_lock(&lock_flags);
+        for (int i = g_mount_count - 1; i >= 0; i--) {
                 if (strcmp(g_mounts[i].path, path) == 0) {
+                        /* Do not expose a covered layer with its top layer's
+                         * descendants still attached to the same flat paths. */
+                        int covered = 0;
+                        for (int j = 0; j < i; j++)
+                                if (g_mounts[j].driver &&
+                                    strcmp(g_mounts[j].path, path) == 0)
+                                        covered = 1;
+                        if (covered)
+                                for (int j = 0; j < g_mount_count; j++)
+                                        if (g_mounts[j].driver &&
+                                            g_mounts[j].path_len > g_mounts[i].path_len &&
+                                            strncmp(g_mounts[j].path, path, g_mounts[i].path_len) == 0 &&
+                                            (g_mounts[i].path_len == 1 ||
+                                             g_mounts[j].path[g_mounts[i].path_len] == '/'))
+                                                goto fail;
                         if (g_mounts[i].refs > 1) {
                                 g_mounts[i].refs--;
+                                ns_mount_table_unlock(lock_flags);
                                 return 0;
                         }
+                        struct fs_mount_ref *object = g_mounts[i].object;
+                        fs_mount_ref_detach(object);
                         // remove this mount by shifting remaining entries
                         for (int j = i; j + 1 < g_mount_count; j++) g_mounts[j] = g_mounts[j+1];
                         // clear last
@@ -956,15 +1259,36 @@ int fs_unmount(const char *path) {
                         g_mounts[g_mount_count].refs = 0;
                         g_mounts[g_mount_count].bind_source[0] = '\0';
                         g_mounts[g_mount_count].source[0] = '\0';
+                        g_mounts[g_mount_count].object = NULL;
+                        ns_mount_table_unlock(lock_flags);
+                        fs_mount_ref_put(object);
                         return 0;
                 }
         }
+fail:
+        ns_mount_table_unlock(lock_flags);
         return -1;
 }
 
 static int fs_file_mark_opened(struct fs_file *file) {
         if (!file) return -9;
-        if (file->refcount < 1) file->refcount = 1;
+        if (file->path && !__atomic_load_n(&file->mount_device, __ATOMIC_ACQUIRE)) {
+                uint64_t device = fs_get_mount_device(file->path);
+                uint64_t unset = 0;
+                if (device)
+                        __atomic_compare_exchange_n(&file->mount_device, &unset, device,
+                                                    0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        }
+        /* Some drivers return a fresh handle with a zero refcount; others
+         * (notably /dev/fd) return an already referenced, shared handle.
+         * Never mix a plain access here with fs_file_get/free's atomics.
+         * The caller must already own the returned handle; this does not
+         * make an unprotected descriptor-table lookup safe. */
+        int refs = __atomic_load_n(&file->refcount, __ATOMIC_ACQUIRE);
+        while (refs < 1 &&
+               !__atomic_compare_exchange_n(&file->refcount, &refs, 1, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                ;
         int rc = fs_file_account(file);
         thread_t *t = thread_current();
         if (rc < 0 && t) t->fs_open_error = -rc;
@@ -981,6 +1305,8 @@ struct fs_file *fs_open_nofollow(const char *path) {
         size_t logical_len = strlen(path);
         if (logical_len >= sizeof(logical)) return NULL;
         memcpy(logical, path, logical_len + 1);
+        unsigned int rewalks = 0;
+rewalk_mount:
         if (fs_translate_mount_path(logical, backing, sizeof(backing)) != 0)
                 return NULL;
         path = backing;
@@ -989,6 +1315,11 @@ struct fs_file *fs_open_nofollow(const char *path) {
                 struct fs_file *file = NULL;
                 int rr = mount_drv->ops->open(path, &file);
 
+                if (rr == -11 && mount_drv->ops->open_rewalk_eagain) {
+                        if (++rewalks <= 8) goto rewalk_mount;
+                        if (caller) caller->fs_open_error = 40; /* ELOOP */
+                        return NULL;
+                }
                 if (rr == 0 && file) {
                         if (!file->fs_private) file->fs_private = (void*)mount_drv;
                         if (fs_file_set_user_path(file, logical) != 0) {
@@ -999,6 +1330,9 @@ struct fs_file *fs_open_nofollow(const char *path) {
                         return file;
                 }
 
+                if (caller && mount_drv->ops->open_returns_errno &&
+                    rr < -1 && rr >= -4095)
+                        caller->fs_open_error = -rr;
                 return NULL;
         }
         for (int i = 0; i < g_drivers_count; i++) {
@@ -1038,7 +1372,11 @@ struct fs_file *fs_open_nofollow(const char *path) {
                         if (fs_file_mark_opened(file) != 0) { fs_file_free(file); return NULL; }
                         return file;
                 }
-                if (r < 0 && r != -1) return NULL; // real error
+                if (r < 0 && r != -1) {
+                        if (caller && drv->ops->open_returns_errno && r >= -4095)
+                                caller->fs_open_error = -r;
+                        return NULL;
+                }
         }
         return NULL;
 }
@@ -1383,6 +1721,7 @@ struct fs_file *fs_create_file(const char *path) {
                                         fs_file_free(file);
                                         return NULL;
                                 }
+                                file->mount_device = fs_get_mount_device(logical);
                         }
                         return file;
                 }
@@ -1403,6 +1742,7 @@ struct fs_file *fs_create_file(const char *path) {
                                 fs_file_free(file);
                                 return NULL;
                         }
+                        file->mount_device = fs_get_mount_device(logical);
                         return file;
                 }
                 if (r < 0 && r != -1) {
@@ -1439,6 +1779,10 @@ struct fs_file *fs_open(const char *path) {
                         fs_file_free(f);
                 }
         } else {
+                /* A driver that explicitly reports Linux errors may have
+                 * blocked for a daemon response. Never repeat that request. */
+                if (caller && caller->fs_open_error)
+                        return NULL;
                 direct_miss = 1;
         }
 
@@ -1464,6 +1808,9 @@ struct fs_file *fs_open(const char *path) {
                         result = file;
                 } else {
                         /* Path is under a mount; do not fall through so /dev returns devfs, not empty ramfs */
+                        if (caller && mount_drv->ops->open_returns_errno &&
+                            rr < -1 && rr >= -4095)
+                                caller->fs_open_error = -rr;
                         kfree(resolved_path);
                         return NULL;
                 }
@@ -1480,7 +1827,11 @@ struct fs_file *fs_open(const char *path) {
                                 result = file;
                                 break;
                         }
-                        if (r < 0 && r != -1) break;
+                        if (r < 0 && r != -1) {
+                                if (caller && drv->ops->open_returns_errno && r >= -4095)
+                                        caller->fs_open_error = -r;
+                                break;
+                        }
                 }
         }
 
@@ -1890,16 +2241,18 @@ fix_mode:
         /* Linux: each mount is a distinct st_dev so tools can detect mountpoints
          * (stat(path).st_dev != stat(path/..).st_dev). */
         {
-                int mi = file->path ? fs_get_mount_index(file->path) : -1;
-                st->st_dev = (dev_t)(mi >= 0 ? (mi + 2) : 1);
+                uint64_t device = __atomic_load_n(&file->mount_device, __ATOMIC_ACQUIRE);
+                if (!device && file->path) device = fs_get_mount_device(file->path);
+                st->st_dev = (dev_t)(device ? device : 1);
         }
         return 0;
 done:
         st->st_size = (off_t)file->size;
         st->st_nlink = 1;
         {
-                int mi = file->path ? fs_get_mount_index(file->path) : -1;
-                st->st_dev = (dev_t)(mi >= 0 ? (mi + 2) : 1);
+                uint64_t device = __atomic_load_n(&file->mount_device, __ATOMIC_ACQUIRE);
+                if (!device && file->path) device = fs_get_mount_device(file->path);
+                st->st_dev = (dev_t)(device ? device : 1);
         }
         return 0;
 }
@@ -1927,6 +2280,8 @@ int vfs_ftruncate(struct fs_file *file, off_t length) {
 }
 
 int vfs_stat(const char *path, struct stat *st) {
+        thread_t *caller = thread_current();
+        if (caller) caller->fs_open_error = 0;
         if (!path || !st) return -1;
         int ns_pid;
         enum ns_type ns_type;
@@ -1949,6 +2304,8 @@ int vfs_stat(const char *path, struct stat *st) {
 
 /* Like lstat(): do not follow the final symlink. */
 int vfs_lstat(const char *path, struct stat *st) {
+        thread_t *caller = thread_current();
+        if (caller) caller->fs_open_error = 0;
         if (!path || !st) return -1;
         int ns_pid;
         enum ns_type ns_type;

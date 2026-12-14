@@ -2,8 +2,13 @@
 
 void acquire(spinlock_t *lock)
 {
-    while (__sync_lock_test_and_set(&lock->lock, 1))
-        ;
+    for (;;) {
+        if (!__sync_lock_test_and_set(&lock->lock, 1))
+            return;
+        /* Poll without repeated locked writes while another CPU owns it. */
+        while (__atomic_load_n(&lock->lock, __ATOMIC_RELAXED))
+            asm volatile("pause" ::: "memory");
+    }
 }
 
 void release(spinlock_t *lock)
@@ -28,8 +33,7 @@ void acquire_irqsave(spinlock_t *lock, unsigned long *rflags)
         :
         : "memory");
     *rflags = f;
-    while (__sync_lock_test_and_set(&lock->lock, 1))
-        asm volatile("pause" ::: "memory");
+    acquire(lock);
 }
 
 void release_irqrestore(spinlock_t *lock, unsigned long rflags)

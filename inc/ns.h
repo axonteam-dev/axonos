@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <fs.h>
+#include <mount_ref.h>
 #include <utsname_host.h>
 
 struct process;
@@ -52,6 +53,8 @@ struct ns_mount {
 	size_t path_len;
 	struct fs_driver *driver;
 	unsigned int refs;
+	uint64_t device; /* stable Linux-encoded pseudo device for this mount */
+	struct fs_mount_ref *object; /* one reference per namespace table entry */
 	uint64_t flags;
 	uint8_t bind_directory;
 	char bind_source[512];
@@ -95,6 +98,10 @@ int ns_uts_set_domainname(const char *buf, size_t len);
 
 /* Mount namespace table used by the VFS. */
 struct ns_mount *ns_mnt_vec(int **countp);
+/* Protects namespace selection and mount-table mutation/snapshot. Never hold
+ * across VFS callbacks or operations which can sleep. */
+void ns_mount_table_lock(unsigned long *flags);
+void ns_mount_table_unlock(unsigned long flags);
 struct ipc_namespace *ns_current_ipc(void);
 struct net_namespace *ns_current_net(void);
 struct pid_namespace *ns_current_pid_ns(void);

@@ -15,11 +15,15 @@ with tempfile.TemporaryDirectory(prefix="axon-build-") as tmp:
     header = build / "include/generated/autoconf.h"
     conf = build / "include/config/auto.conf"
     assert "#define FAT32_SUPPORT 1" in header.read_text()
+    assert "#define AUTOFS_PROTOCOL 1" in header.read_text()
+    assert "#define AXON_EXPERIMENTAL_SMP 1" in header.read_text()
     times = (header.stat().st_mtime_ns, conf.stat().st_mtime_ns)
     configure()
     assert times == (header.stat().st_mtime_ns, conf.stat().st_mtime_ns)
     configure("config.production.cfg")
     assert "#define AXON_PRODUCTION 1" in header.read_text()
+    assert "#define AUTOFS_PROTOCOL 1" in header.read_text()
+    assert "#define AXON_EXPERIMENTAL_SMP 1" in header.read_text()
     configure()
     assert "#define AXON_PRODUCTION 1" not in header.read_text()
     header.unlink()

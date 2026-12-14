@@ -814,6 +814,10 @@ mkdir -p "$OUTPUT_DIR"
 bash "$ROOT/tools/prepare-xfce-assets.sh" "$ROOTFS"
 # xfdesktop 4.20.1 queries the desktop folder before it can create it.
 python3 "$ROOT/tools/prepare-xfce-desktop.py" "$ROOTFS"
+# Lightweight defaults are part of every image, not an opt-in session.
+python3 "$ROOT/tools/prepare-xfce-performance.py" "$ROOTFS"
+# Prepare caches after all font/icon packages and assets have been installed.
+bash "$ROOT/tools/prepare-xfce-caches.sh" "$ROOTFS"
 install -d "$ROOTFS/usr/local/bin"
 install -m 755 "$ROOT/tools/ax-xfce-check.sh" "$ROOTFS/usr/local/bin/ax-xfce-check"
 # The image ships the Debian/glibc archive only. Remove stale custom X11/Xeyes
@@ -822,6 +826,11 @@ rm -rf "$ROOTFS/opt/axonos-x11" "$ROOTFS/opt/axonos-xterm-xinit.tar.gz" \
        "$ROOTFS/opt/axonos-xeyes" "$ROOTFS/opt/axonos-xeyes.tar.gz" \
        "$ROOTFS/usr/local/bin/ax-xcheck"
 SFS_OUT="${OUTPUT%.iso}.sfs"
+KERNEL_BUILD="$(cd "$(dirname "$KERNEL")" && pwd)"
+if grep -qx 'AUTOFS_FS=m' "$KERNEL_BUILD/include/config/auto.conf"; then
+    python3 "$ROOT/tools/autofs-test/install-module.py" "$ROOTFS" \
+        "$KERNEL_BUILD/modules/autofs4.ko"
+fi
 # No host DNS settings are copied into the image. resolved creates this target
 # after boot and refreshes it whenever networkd publishes DHCP changes.
 rm -f "$ROOTFS/etc/resolv.conf"
@@ -845,6 +854,9 @@ ISO_TREE="$WORK/iso"
 cp -a "$ROOT/iso" "$ISO_TREE"
 cp "$KERNEL" "$ISO_TREE/boot/axonos.elf"
 cp "$SFS_OUT" "$ISO_TREE/boot/initfs.sfs"
+LINUX_IMAGE="$WORK/axon"
+python3 "$ROOT/tools/linux-boot-lab/build-image.py" --build-dir "$KERNEL_BUILD" "$LINUX_IMAGE"
+cp "$LINUX_IMAGE" "$ISO_TREE/boot/axon"
 python3 - "$ISO_TREE/boot/grub/grub.cfg" <<'PY'
 from pathlib import Path
 import sys

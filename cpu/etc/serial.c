@@ -1,5 +1,48 @@
 #include <stdint.h>
 #include <serial.h>
+#include <spinlock.h>
+
+#define SERIAL_CONSOLE_PORT 0x3f8
+#define SERIAL_CONSOLE_SPINS 1024u
+
+static spinlock_t serial_console_lock;
+static int serial_console_initialized;
+
+void serial_console_write(const char *data, size_t length)
+{
+    unsigned long flags;
+
+    if (!data || !length)
+        return;
+    /* Bound each IRQ-disabled region even for a large userspace tty write. */
+    while (length) {
+        size_t chunk = length > 64 ? 64 : length;
+        acquire_irqsave(&serial_console_lock, &flags);
+        if (!serial_console_initialized) {
+            outb(SERIAL_CONSOLE_PORT + 1, 0);
+            outb(SERIAL_CONSOLE_PORT + 3, 0x80);
+            outb(SERIAL_CONSOLE_PORT, 1);
+            outb(SERIAL_CONSOLE_PORT + 1, 0);
+            outb(SERIAL_CONSOLE_PORT + 3, 3);
+            outb(SERIAL_CONSOLE_PORT + 2, 0xc7);
+            outb(SERIAL_CONSOLE_PORT + 4, 3);
+            serial_console_initialized = 1;
+        }
+        for (size_t i = 0; i < chunk; i++) {
+            unsigned spins = SERIAL_CONSOLE_SPINS;
+            uint8_t status;
+            do {
+                status = inb(SERIAL_CONSOLE_PORT + 5);
+            } while (status != 0xff && !(status & 0x20) && --spins);
+            if (status == 0xff || !(status & 0x20))
+                break;
+            outb(SERIAL_CONSOLE_PORT, (unsigned char)data[i]);
+        }
+        release_irqrestore(&serial_console_lock, flags);
+        data += chunk;
+        length -= chunk;
+    }
+}
 
 unsigned char   inb(unsigned short port)
 {

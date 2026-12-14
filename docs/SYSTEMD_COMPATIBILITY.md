@@ -27,6 +27,17 @@ log level or change uname's release merely to make them disappear.
   records the caller's process identity and signal. Alt-Up delivers that signal
   to the live registered process, rather than just returning success. Invalid
   signals, SIGKILL and unprivileged registration are rejected.
+- `autofs4` now registers a native direct-v5 filesystem and `/dev/autofs`.
+  The misc sysfs entry is created only after both registrations succeed.
+  `AUTOFS_FS=m` builds an AxonOS registration module; boot-time `/etc/modules`
+  loading calls the real registration path. This is not the upstream Linux
+  autofs module ABI. Short diskless BIOS and OVMF boots with two CPUs reached
+  systemd's welcome without `Failed to find module 'autofs4'`.
+
+The autofs guest fixture also passed READY after a covering tmpfs, FAIL
+propagation as ENODEV, and cleanup. Expiration, indirect/offset maps and
+end-to-end systemd `.automount` unit integration are not validated/supported
+by that fixture; see `tools/autofs-test/README.md`.
 
 Host regressions cover sysctl parsing, state changes, object/reference
 accounting, EMFILE/ENFILE, systemd's halving loop, and kbrequest registration
@@ -49,8 +60,9 @@ PAM and SSH policy files are not overwritten. Extra-package provenance is in
 `usr/share/axonos/runtime-extra-packages.json` inside the overlay.
 
 Installing these libraries fixes missing userspace dependencies; it does **not**
-implement Linux module loading, the BPF verifier/interpreter, cgroup-BPF hooks
-or autofs. Those capabilities may still produce unsupported-feature messages.
+implement the BPF verifier/interpreter, cgroup-BPF hooks or autofs. A narrow
+Linux 6.6 `.ko` ABI subset is implemented, but arbitrary kernel modules are not
+supported. Those capabilities may still produce unsupported-feature messages.
 AxonOS continues to report its own `4.1.0-axonos` release; systemd's Linux 5.4
 baseline warning remains until there is a justified compatibility baseline,
 not just a different version string. Full Linux parity is not claimed.

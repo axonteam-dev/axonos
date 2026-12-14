@@ -631,26 +631,9 @@ void process_release_vfork_parent(process_t *child,
 void process_exec_reset(process_t *process, thread_t *thread) {
     if (!process)
         return;
-    for (int fd = 0; fd < PROCESS_MAX_FD; ++fd) {
-        if (!process->fd_cloexec[fd])
-            continue;
-        struct fs_file *file = process->fds[fd];
-        if (!file)
-            continue;
-        int n = 0;
-        for (int j = fd; j < PROCESS_MAX_FD; ++j) {
-            if (!process->fd_cloexec[j] || process->fds[j] != file)
-                continue;
-            process->fds[j] = NULL;
-            process->fd_cloexec[j] = 0;
-            if (thread)
-                thread->fds[j] = NULL;
-            fs_file_fd_close(file);
-            n++;
-        }
-        for (int k = 0; k < n; k++)
-            fs_file_free(file);
-    }
+    if (thread && thread->process == process)
+        for (int fd = 0; fd < PROCESS_MAX_FD && fd < THREAD_MAX_FD; ++fd)
+            (void)thread_fd_close_cloexec_for(thread, fd);
     for (int sig = 1; sig <= PROCESS_SIGNAL_MAX; ++sig) {
         /* SIG_DFL=0 and SIG_IGN=1; ignored dispositions survive exec. */
         if (process->signal_handlers[sig] > 1) {

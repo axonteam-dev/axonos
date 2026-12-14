@@ -115,6 +115,8 @@ struct fs_file *devfs_open_direct(const char *path);
 /* Create a character device node at given path and associate with driver_private.
    driver_private is stored and later returned in fs_file->driver_private on open. */
 int devfs_create_char_node(const char *path, void *driver_private);
+int devfs_is_autofs_control(const struct fs_file *file);
+int devfs_register_autofs_control(void);
 /* Find block device index by path (returns -1 if not found) */
 int devfs_find_block_by_path(const char *path);
 /* Return underlying disk device_id for block node path, or -1 if not found */

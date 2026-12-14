@@ -24,6 +24,7 @@ struct fs_file {
     /* Stable page-cache key. 0 means this handle is not cacheable. */
     uint64_t backing_id;
     uint64_t backing_gen;
+    uint64_t mount_device;     /* st_dev captured at open, survives overmount */
     int limit_accounted;      /* counted once per open file description */
     uint8_t inode_kind_known; /* driver already supplied the no-follow inode type */
     uint8_t is_symlink;       /* unresolved symlink; fs_open must resolve it */
@@ -66,6 +67,10 @@ struct fs_driver_ops {
     int (*rename)(const char *oldpath, const char *newpath);
     /* Optional unlink/remove: unlink(path). Return 0 on success. */
     int (*unlink)(const char *path);
+    /* open() returns Linux -errno rather than legacy driver-specific errors. */
+    int open_returns_errno;
+    /* A completed automount may request a fresh mount-table walk with -EAGAIN. */
+    int open_rewalk_eagain;
 };
 
 /* Registered driver object */
@@ -73,6 +78,7 @@ struct fs_driver {
     struct fs_driver_ops *ops;
     void *driver_data; /* for future use */
 };
+struct fs_mount_ref;
 
 /* extendable driver operations (chmod optional) */
 /* Note: keep single definition above; chmod added here for drivers that support it */
@@ -84,6 +90,15 @@ void inotify_notify_move(const char *oldpath, const char *newpath, int is_dir);
 int fs_register_driver(struct fs_driver *drv);
 int fs_unregister_driver(struct fs_driver *drv);
 int fs_mount(const char *path, struct fs_driver *drv);
+/* The table takes its own reference; caller retains its reference. drv and
+ * drv->ops must have static/kernel lifetime: legacy driver lookups return raw
+ * driver pointers. Per-mount mutable state belongs only in the retained ref. */
+int fs_mount_with_ref(const char *path, struct fs_driver *drv, struct fs_mount_ref *ref);
+/* Returns a retained ref for the visible longest-prefix mount, or NULL.
+ * If requested, device is captured under the same namespace lock. */
+struct fs_mount_ref *fs_get_mount_ref(const char *path, uint64_t *device);
+/* Find an exact managed layer even underneath an overmount; returns a ref. */
+struct fs_mount_ref *fs_get_mount_ref_by_device(const char *path, uint64_t device);
 /* Bind an existing regular file at another existing regular-file path. */
 int fs_bind_mount_file(const char *source, const char *target);
 int fs_bind_mount_dir(const char *source, const char *target, uint64_t flags);
@@ -101,6 +116,7 @@ struct fs_driver *fs_get_file_driver(const struct fs_file *file);
 struct fs_driver *fs_get_mount_driver_exact(const char *path);
 /* Mount table index for longest-prefix match, or -1. Used for st_dev. */
 int fs_get_mount_index(const char *path);
+uint64_t fs_get_mount_device(const char *path);
 /* Get mount path for a registered driver. Returns 0 on success and fills out, -1 if not found. */
 int fs_get_mount_path(const struct fs_driver *drv, char *out, size_t outlen);
 /* Get the matching mount prefix for a given path (longest prefix). Returns 0 on success. */

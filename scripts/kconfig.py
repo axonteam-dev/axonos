@@ -32,8 +32,8 @@ def entries(path, legacy):
             continue
         else:
             raise ValueError(f"{path}:{number}: invalid configuration entry")
-        if value not in ("y", "n"):
-            raise ValueError(f"{path}:{number}: unsupported {key}={value}; modules are not implemented")
+        if value not in ("y", "n") and not (key == "AUTOFS_FS" and value == "m"):
+            raise ValueError(f"{path}:{number}: unsupported {key}={value}")
         result[key] = value
     return result
 
@@ -53,7 +53,7 @@ def prepare(conf, target, legacy):
     with tempfile.TemporaryDirectory(prefix="axon-kconfig-") as tmp:
         normalized = Path(tmp) / ".config"
         normalized.write_text("\n".join(
-            f"CONFIG_{k}=y" if v == "y" else f"# CONFIG_{k} is not set"
+            f"CONFIG_{k}={v}" if v in ("y", "m") else f"# CONFIG_{k} is not set"
             for k, v in requested.items()) + "\n")
         normalize(conf, normalized)
         resolved = entries(normalized, legacy=False)

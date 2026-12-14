@@ -32,6 +32,8 @@
 #include <exec.h>
 #include <user_vma.h>
 #include <syscall.h>
+#include <kmod.h>
+#include <autofs_vfs.h>
 #include <utsname_host.h>
 #include <keyring.h>
 #include <cgroup.h>
@@ -1052,12 +1054,10 @@ static ssize_t procfs_show_mountinfo(char *buf, size_t size, void *priv) {
     return (ssize_t)w;
 }
 
-/* Linux /proc/modules — monolithic kernel: present and empty so lsmod works. */
+/* Linux /proc/modules — live list of loaded ELF modules. */
 static ssize_t procfs_show_modules(char *buf, size_t size, void *priv) {
     (void)priv;
-    (void)buf;
-    (void)size;
-    return 0;
+    return (ssize_t)kmod_show_modules(buf, size);
 }
 static ssize_t procfs_show_filesystems(char *buf, size_t size, void *priv) {
     (void)priv;
@@ -1076,6 +1076,15 @@ static ssize_t procfs_show_filesystems(char *buf, size_t size, void *priv) {
     size_t len = sizeof(text) - 1;
     if (len > size) len = size;
     memcpy(buf, text, len);
+#if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
+    if (axon_autofs_vfs_is_registered() && len < size) {
+        static const char autofs[] = "nodev\tautofs\n";
+        size_t n = sizeof(autofs) - 1;
+        if (n > size - len) n = size - len;
+        memcpy(buf + len, autofs, n);
+        len += n;
+    }
+#endif
     return (ssize_t)len;
 }
 

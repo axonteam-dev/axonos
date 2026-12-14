@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 
 unsigned char   inb(unsigned short port);
 void    outb(unsigned short port, unsigned char data);
@@ -15,3 +16,6 @@ uint32_t inportl(uint16_t _port);
 uint16_t inports(uint16_t _port);
 void outports(uint16_t _port, uint16_t _data);
 void outportl(uint16_t _port, uint32_t _data);
+
+/* Best-effort COM1 console output. Never waits indefinitely for absent UART. */
+void serial_console_write(const char *data, size_t length);

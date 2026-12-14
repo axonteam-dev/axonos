@@ -208,6 +208,10 @@ typedef struct syscall_frame {
 /* Linux x86_64: I/O privilege (Xorg xf86EnableIOPorts). */
 #define SYS_iopl   172
 #define SYS_ioperm 173
+/* Linux x86_64 loadable modules. */
+#define SYS_init_module   175
+#define SYS_delete_module 176
+#define SYS_finit_module  313
 
 /* Linux x86_64: close_range = 436 */
 #define SYS_close_range 436

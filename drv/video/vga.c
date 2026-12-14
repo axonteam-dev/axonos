@@ -329,6 +329,7 @@ void vga_write_str_xy(uint32_t x, uint32_t y, const char *s, uint8_t attr) {
 
 void kprint(uint8_t *str) {
         if (!str) return;
+        serial_console_write((const char *)str, strlen((const char *)str));
         unsigned long fl;
         acquire_irqsave(&vga_lock_spin, &fl);
         while (*str) console_putc_nolock(*str++, GRAY_ON_BLACK);
@@ -738,8 +739,10 @@ static int utoa_rev(unsigned long long v, unsigned base, int upper, char *out)
 static inline void kprintf_putc_locked(struct devfs_tty *tty, uint8_t ch, uint8_t color) {
         if (tty)
                 devfs_tty_console_write_locked(tty, (const char *)&ch, 1);
-        else
+        else {
+                serial_console_write((const char *)&ch, 1);
                 console_putc_nolock(ch, color);
+        }
 }
 
 static inline void kprintf_putn_locked(struct devfs_tty *tty, uint8_t ch, int count, uint8_t color) {

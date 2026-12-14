@@ -2160,7 +2160,10 @@ int tmpfs_mount(const char *path) {
         struct fs_driver *md = fs_get_mount_driver_exact(path);
         if (md == &tmpfs_driver)
             return 0;
-        if (md) {
+        /* A direct autofs trigger is intentionally covered by the daemon's
+         * real mount. The lower layer remains in the namespace mount stack. */
+        if (md && (!md->ops || !md->ops->name ||
+                   strcmp(md->ops->name, "autofs") != 0)) {
             const char *n = (md->ops && md->ops->name) ? md->ops->name : "?";
             kprintf("tmpfs_mount: EBUSY path=%s have=%s\n", path, n);
             return -1;

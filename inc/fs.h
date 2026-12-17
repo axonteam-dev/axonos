@@ -71,6 +71,8 @@ struct fs_driver_ops {
     int open_returns_errno;
     /* A completed automount may request a fresh mount-table walk with -EAGAIN. */
     int open_rewalk_eagain;
+    /* Synchronize this handle; return 0 or a negative errno. */
+    int (*sync)(struct fs_file *file);
 };
 
 /* Registered driver object */
@@ -112,6 +114,8 @@ int fs_unmount(const char *path);
 struct fs_driver *fs_get_mount_driver(const char *path);
 /* Return the registered driver owning an open file handle. */
 struct fs_driver *fs_get_file_driver(const struct fs_file *file);
+/* Fail closed if the backing filesystem has no synchronization operation. */
+int fs_sync_file(struct fs_file *file);
 /* Exact mountpoint only (Linux: path is a mount point, not merely under one). */
 struct fs_driver *fs_get_mount_driver_exact(const char *path);
 /* Mount table index for longest-prefix match, or -1. Used for st_dev. */

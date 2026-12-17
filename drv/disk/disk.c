@@ -10,9 +10,18 @@
 #include <heap.h>
 #include <vga.h>
 #include <klog.h>
+#include <spinlock.h>
 
 static disk_ops_t *g_disks[DISK_MAX_DEVICES];
 static int g_disk_count = 0;
+
+/*
+ * Several transports share command rings or DMA bounce buffers, including
+ * across device IDs.  Fail concurrent requests rather than corrupting data.
+ * A blocking spinlock is unsafe here: a preempted owner may need the same CPU
+ * to resume, and some callers run before the scheduler is initialized.
+ */
+static spinlock_t g_disk_io_lock;
 
 static int g_sd_count = 0;
 static int g_sr_count = 0;
@@ -55,17 +64,69 @@ int disk_count(void) {
 }
 
 int disk_read_sectors(int device_id, uint32_t lba, void *buf, uint32_t sectors) {
-	if (device_id < 0 || device_id >= g_disk_count) return -1;
-	disk_ops_t *d = g_disks[device_id];
-	if (!d || !d->read) return -1;
-	return d->read(device_id, lba, buf, sectors);
+	if (device_id < 0 || device_id >= g_disk_count)
+		return -1;
+	disk_ops_t *disk = g_disks[device_id];
+	if (!disk || !disk->read)
+		return -1;
+	if (!try_acquire(&g_disk_io_lock))
+		return -1;
+
+	int result = disk->read(device_id, lba, buf, sectors);
+	release(&g_disk_io_lock);
+	return result;
 }
 
 int disk_write_sectors(int device_id, uint32_t lba, const void *buf, uint32_t sectors) {
-	if (device_id < 0 || device_id >= g_disk_count) return -1;
-	disk_ops_t *d = g_disks[device_id];
-	if (!d || !d->write) return -1;
-	return d->write(device_id, lba, buf, sectors);
+	if (device_id < 0 || device_id >= g_disk_count)
+		return -1;
+	disk_ops_t *disk = g_disks[device_id];
+	if (!disk || !disk->write)
+		return -1;
+	if (!try_acquire(&g_disk_io_lock))
+		return -1;
+
+	int result = disk->write(device_id, lba, buf, sectors);
+	release(&g_disk_io_lock);
+	return result;
+}
+
+int disk_flush(int device_id) {
+	if (device_id < 0 || device_id >= g_disk_count)
+		return DISK_ERR_IO;
+	disk_ops_t *disk = g_disks[device_id];
+	if (!disk || !disk->flush)
+		return DISK_ERR_UNSUPPORTED;
+	if (!try_acquire(&g_disk_io_lock))
+		return DISK_ERR_BUSY;
+
+	int result = disk->flush(device_id);
+	release(&g_disk_io_lock);
+	return result;
+}
+
+int disk_update_sectors(int device_id, uint32_t lba, void *scratch, uint32_t sectors,
+                        size_t offset, const void *data, size_t length) {
+	if (device_id < 0 || device_id >= g_disk_count || !scratch || !data || !sectors)
+		return -1;
+	size_t buffer_size = (size_t)sectors * DISK_SECTOR_SIZE;
+	if (buffer_size / DISK_SECTOR_SIZE != sectors ||
+	    offset > buffer_size || length > buffer_size - offset)
+		return -1;
+
+	disk_ops_t *disk = g_disks[device_id];
+	if (!disk || !disk->read || !disk->write)
+		return -1;
+	if (!try_acquire(&g_disk_io_lock))
+		return -1;
+
+	int result = disk->read(device_id, lba, scratch, sectors);
+	if (result == 0) {
+		memcpy((uint8_t *)scratch + offset, data, length);
+		result = disk->write(device_id, lba, scratch, sectors);
+	}
+	release(&g_disk_io_lock);
+	return result;
 }
 
 int disk_sd_index(int device_id) {

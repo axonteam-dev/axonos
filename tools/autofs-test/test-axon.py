@@ -88,7 +88,9 @@ def main():
                 stdout=log, stderr=subprocess.STDOUT)
     qemu = ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "2048",
             "-smp", str(args.smp), "-cdrom", str(out / "test.iso"), "-boot", "d",
-            "-display", "none", "-monitor", "none", "-serial", "stdio",
+            "-display", os.environ.get("AXON_QEMU_DISPLAY", "gtk" if
+                (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "none"),
+            "-monitor", "none", "-serial", "stdio",
             "-nic", "none", "-no-reboot", "-no-shutdown"]
     firmware = "BIOS"
     if args.ovmf_code:

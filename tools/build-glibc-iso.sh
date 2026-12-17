@@ -7,7 +7,7 @@ OUTPUT="${1:-$ROOT/build/axonos.iso}"
 KERNEL="${2:-$ROOT/build/axonos.elf}"
 SOURCE_SFS="$ROOT/iso/boot/initfs.sfs"
 
-for cmd in python3 unshare chroot unsquashfs mksquashfs grub-mkrescue strings; do
+for cmd in python3 unshare chroot unsquashfs mksquashfs grub-mkrescue strings flock; do
     command -v "$cmd" >/dev/null || {
         echo "build-glibc-iso: missing required command: $cmd" >&2
         exit 1
@@ -18,10 +18,14 @@ done
 
 WORK="$(mktemp -d /tmp/opencode/axon-glibc.XXXXXX)"
 RESTORE_RESOLV=0
+PACKED_SFS=""
 cleanup() {
     if [[ "$RESTORE_RESOLV" == 1 ]]; then
         rm -f "$ROOTFS/etc/resolv.conf"
         ln -s ../run/systemd/resolve/resolv.conf "$ROOTFS/etc/resolv.conf"
+    fi
+    if [[ -n "$PACKED_SFS" ]]; then
+        rm -f "$PACKED_SFS"
     fi
     rm -rf "$WORK"
 }
@@ -29,6 +33,44 @@ trap cleanup EXIT INT TERM
 ROOTFS="$WORK/rootfs"
 ROOTFS_EPHEMERAL=0
 CACHE_ROOTFS=/tmp/opencode/debian-trixie-cache
+OUTPUT_DIR="$(dirname "$OUTPUT")"
+mkdir -p "$OUTPUT_DIR"
+SFS_OUT="${OUTPUT%.iso}.sfs"
+CACHE_MANIFEST="${SFS_OUT}.cache.json"
+KERNEL_BUILD="$(cd "$(dirname "$KERNEL")" && pwd)"
+
+# Serialize builds that share an output archive, including its cache manifest.
+exec {CACHE_LOCK}>"${SFS_OUT}.lock"
+flock -x "$CACHE_LOCK"
+
+assemble_iso() {
+    local iso_tree="$WORK/iso"
+    local linux_image="$WORK/axon"
+    local iso_tmp="$WORK/axonos-glibc.iso"
+
+    cp -a "$ROOT/iso" "$iso_tree"
+    cp "$KERNEL" "$iso_tree/boot/axonos.elf"
+    cp "$SFS_OUT" "$iso_tree/boot/initfs.sfs"
+    python3 "$ROOT/tools/linux-boot-lab/build-image.py" --build-dir "$KERNEL_BUILD" "$linux_image"
+    cp "$linux_image" "$iso_tree/boot/axon"
+    python3 - "$iso_tree/boot/grub/grub.cfg" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+lines = []
+for line in s.splitlines():
+    if line.lstrip().startswith("multiboot2 /boot/axonos.elf") and "axon.init=systemd" not in line:
+        line += " axon.init=systemd"
+    lines.append(line)
+p.write_text("\n".join(lines) + "\n")
+PY
+    grub-mkrescue -o "$iso_tmp" "$iso_tree"
+    mv -f "$iso_tmp" "$OUTPUT"
+    echo "build-glibc-iso: wrote $OUTPUT"
+    echo "build-glibc-iso: Debian Trixie + glibc + systemd + apk + opkg + colored dmesg + e2fsprogs + Xfce"
+}
+
 # Reuse the persistent Trixie rootfs cache used by the local ISO workflow.
 # Without this, every plain `make iso` downloads Debian layers and reinstalls
 # hundreds of packages after the kernel's LZ4 line, which looks like a hang.
@@ -42,6 +84,15 @@ if [[ -n "${GLIBC_ROOTFS:-}" ]]; then
         echo "build-glibc-iso: GLIBC_ROOTFS is not a Debian root: $ROOTFS" >&2
         exit 1
     }
+    if [[ "${REBUILD_INITFS:-0}" != 1 && -f "$SFS_OUT" && -f "$CACHE_MANIFEST" ]]; then
+        if CACHE_KEY="$(python3 "$ROOT/tools/initfs-cache.py" fingerprint \
+            "$ROOTFS" "$SOURCE_SFS" "$KERNEL_BUILD")" &&
+            python3 "$ROOT/tools/initfs-cache.py" check "$CACHE_MANIFEST" "$SFS_OUT" "$CACHE_KEY"; then
+            echo "build-glibc-iso: reusing unchanged initfs $SFS_OUT"
+            assemble_iso
+            exit 0
+        fi
+    fi
 else
 ROOTFS_EPHEMERAL=1
 mkdir -p "$ROOTFS"
@@ -388,9 +439,11 @@ exec /usr/bin/dmesg --syslog --color=always "$@"
 EOF
 chmod 0755 "$ROOTFS/usr/local/bin/dmesg"
 
-# Destructive disk installer. It stays inert unless called with --yes-wipe.
+# Destructive disk installer remains release-gated; the TUI does not bypass it.
 install -D -m 0755 "$ROOT/tools/axon-install-disk.sh" \
     "$ROOTFS/usr/local/sbin/axon-install"
+install -D -m 0755 "$ROOT/tools/axon-install-tui.sh" \
+    "$ROOTFS/usr/local/bin/axon-install-tui"
 
 # AxonOS boot integration: Debian systemd is PID 1; BusyBox is only a static
 # rescue applet. All dynamic userland uses Debian glibc.
@@ -809,8 +862,6 @@ for binary in /usr/lib/systemd/systemd /usr/sbin/mke2fs /usr/lib/xorg/Xorg; do
     fi
 done
 
-OUTPUT_DIR="$(dirname "$OUTPUT")"
-mkdir -p "$OUTPUT_DIR"
 bash "$ROOT/tools/prepare-xfce-assets.sh" "$ROOTFS"
 # xfdesktop 4.20.1 queries the desktop folder before it can create it.
 python3 "$ROOT/tools/prepare-xfce-desktop.py" "$ROOTFS"
@@ -825,8 +876,6 @@ install -m 755 "$ROOT/tools/ax-xfce-check.sh" "$ROOTFS/usr/local/bin/ax-xfce-che
 rm -rf "$ROOTFS/opt/axonos-x11" "$ROOTFS/opt/axonos-xterm-xinit.tar.gz" \
        "$ROOTFS/opt/axonos-xeyes" "$ROOTFS/opt/axonos-xeyes.tar.gz" \
        "$ROOTFS/usr/local/bin/ax-xcheck"
-SFS_OUT="${OUTPUT%.iso}.sfs"
-KERNEL_BUILD="$(cd "$(dirname "$KERNEL")" && pwd)"
 if grep -qx 'AUTOFS_FS=m' "$KERNEL_BUILD/include/config/auto.conf"; then
     python3 "$ROOT/tools/autofs-test/install-module.py" "$ROOTFS" \
         "$KERNEL_BUILD/modules/autofs4.ko"
@@ -845,32 +894,33 @@ APT_GID="$(awk -F: '$1 == "_apt" { print $4; exit }' "$ROOTFS/etc/passwd")"
     echo "build-glibc-iso: missing _apt account" >&2
     exit 1
 }
-unshare -Ur mksquashfs "$ROOTFS" "$SFS_OUT" -comp gzip -b 131072 -noappend \
+CACHE_KEY_BEFORE=""
+if ! CACHE_KEY_BEFORE="$(python3 "$ROOT/tools/initfs-cache.py" fingerprint \
+    "$ROOTFS" "$SOURCE_SFS" "$KERNEL_BUILD")"; then
+    echo "build-glibc-iso: cannot fingerprint initfs inputs; cache will not be reused" >&2
+    CACHE_KEY_BEFORE=""
+fi
+PACKED_SFS="$(mktemp "$OUTPUT_DIR/.axon-initfs.XXXXXX")"
+unshare -Ur mksquashfs "$ROOTFS" "$PACKED_SFS" -comp gzip -b 131072 -noappend \
     -p "var/lib/apt/lists/partial m 0700 $APT_UID $APT_GID" \
     -p "var/cache/apt/archives/partial m 0700 $APT_UID $APT_GID" \
     -processors "$(nproc 2>/dev/null || echo 2)" >/dev/null
 
-ISO_TREE="$WORK/iso"
-cp -a "$ROOT/iso" "$ISO_TREE"
-cp "$KERNEL" "$ISO_TREE/boot/axonos.elf"
-cp "$SFS_OUT" "$ISO_TREE/boot/initfs.sfs"
-LINUX_IMAGE="$WORK/axon"
-python3 "$ROOT/tools/linux-boot-lab/build-image.py" --build-dir "$KERNEL_BUILD" "$LINUX_IMAGE"
-cp "$LINUX_IMAGE" "$ISO_TREE/boot/axon"
-python3 - "$ISO_TREE/boot/grub/grub.cfg" <<'PY'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-s = p.read_text()
-lines = []
-for line in s.splitlines():
-    if line.lstrip().startswith("multiboot2 /boot/axonos.elf") and "axon.init=systemd" not in line:
-        line += " axon.init=systemd"
-    lines.append(line)
-p.write_text("\n".join(lines) + "\n")
-PY
-ISO_TMP="$WORK/axonos-glibc.iso"
-grub-mkrescue -o "$ISO_TMP" "$ISO_TREE"
-mv -f "$ISO_TMP" "$OUTPUT"
-echo "build-glibc-iso: wrote $OUTPUT"
-echo "build-glibc-iso: Debian Trixie + glibc + systemd + apk + opkg + colored dmesg + e2fsprogs + Xfce"
+if [[ -f "$SFS_OUT" ]]; then
+    chmod --reference="$SFS_OUT" "$PACKED_SFS"
+else
+    printf -v archive_mode '%03o' "$(( 0666 & ~$(umask) ))"
+    chmod "$archive_mode" "$PACKED_SFS"
+fi
+mv -f "$PACKED_SFS" "$SFS_OUT"
+PACKED_SFS=""
+if [[ -n "$CACHE_KEY_BEFORE" ]] &&
+    CACHE_KEY_AFTER="$(python3 "$ROOT/tools/initfs-cache.py" fingerprint \
+        "$ROOTFS" "$SOURCE_SFS" "$KERNEL_BUILD")" &&
+    [[ "$CACHE_KEY_BEFORE" == "$CACHE_KEY_AFTER" ]]; then
+    python3 "$ROOT/tools/initfs-cache.py" record "$CACHE_MANIFEST" "$SFS_OUT" "$CACHE_KEY_AFTER"
+else
+    echo "build-glibc-iso: initfs inputs changed during packing; cache will not be reused" >&2
+fi
+
+assemble_iso

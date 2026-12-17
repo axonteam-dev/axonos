@@ -64,14 +64,18 @@ if mountpoint -q "$MEDIA"; then
     exit 1
 fi
 
-# Verify the boot medium before partitioning. Only unmount a mount made here.
+# Verify the boot medium before partitioning. Only unmount mounts made here.
 MEDIA_MOUNTED=0
-cleanup_media() {
+TARGET_MOUNTED=0
+cleanup_mounts() {
+    if [ "$TARGET_MOUNTED" -eq 1 ]; then
+        umount "$MNT" || echo "warning: could not unmount $MNT" >&2
+    fi
     if [ "$MEDIA_MOUNTED" -eq 1 ]; then
         umount "$MEDIA" || echo "warning: could not unmount $MEDIA" >&2
     fi
 }
-trap cleanup_media EXIT
+trap cleanup_mounts EXIT
 mount -t iso9660 /dev/sr0 "$MEDIA" || mount -t iso9660 /dev/sr1 "$MEDIA" || {
     echo "cannot mount AxonOS boot media" >&2
     exit 1
@@ -97,6 +101,7 @@ blockdev --rereadpt "$DISK" || {
 
 mkfs.ext2 -F -b 4096 -L AXONROOT "$PART"
 mount -t ext2 "$PART" "$MNT"
+TARGET_MOUNTED=1
 
 echo "Copying running root filesystem (pseudo filesystems excluded)"
 for dir in dev proc run sys tmp mnt media cdrom; do
@@ -106,7 +111,9 @@ done
 chmod 1777 "$MNT/tmp"
 for dir in bin boot etc home lib lib64 opt root sbin srv usr var; do
     [ -e "/$dir" ] || continue
-    cp -a "/$dir" "$MNT"/
+    # Show each copied path: /usr can contain thousands of files and otherwise
+    # a slow installation looks indistinguishable from a stalled one.
+    cp -av "/$dir" "$MNT"/
 done
 
 echo "Installing kernel from the boot media"
@@ -140,5 +147,6 @@ grub-install --target=i386-pc --boot-directory="$MNT/boot" "$DISK"
 
 sync
 umount "$MNT"
+TARGET_MOUNTED=0
 rmdir "$MNT" 2>/dev/null || true
 echo "Done. Remove the ISO and boot from $DISK."

@@ -10,6 +10,7 @@
 #define SCSI_READ_CAPACITY_10  0x25
 #define SCSI_READ_10           0x28
 #define SCSI_WRITE_10          0x2A
+#define SCSI_SYNCHRONIZE_CACHE_10 0x35
 
 /* Direction for execute_command */
 #define SCSI_DATA_NONE  0

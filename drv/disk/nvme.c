@@ -37,6 +37,7 @@
 #define NVME_ADMIN_OPC_IDENTIFY     0x06
 #define NVME_ADMIN_OPC_SET_FEATURES 0x09
 
+#define NVME_NVM_OPC_FLUSH 0x00
 #define NVME_NVM_OPC_WRITE 0x01
 #define NVME_NVM_OPC_READ  0x02
 
@@ -51,6 +52,9 @@
 #define NVME_IO_DEPTH 64
 
 #define NVME_TIMEOUT_MS 2000
+#ifndef NVME_POLL_ITERATIONS
+#define NVME_POLL_ITERATIONS (NVME_TIMEOUT_MS * 2000)
+#endif
 
 extern uint64_t virt_to_phys(uint64_t va);
 
@@ -104,6 +108,7 @@ typedef struct {
 	uint16_t io_qid;
 
 	uint16_t next_cid;
+	int queue_failed;
 
 	void *io_bounce;
 } nvme_dev_t;
@@ -176,6 +181,8 @@ static int nvme_submit_and_wait(nvme_dev_t *d,
                                 int is_admin,
                                 const nvme_sqe_t *cmd,
                                 nvme_cqe_t *out_cqe) {
+	if (d->queue_failed)
+		return -1;
 	nvme_sqe_t *sq = is_admin ? d->admin_sq : d->io_sq;
 	nvme_cqe_t *cq = is_admin ? d->admin_cq : d->io_cq;
 	uint16_t *sq_tail = is_admin ? &d->admin_sq_tail : &d->io_sq_tail;
@@ -198,7 +205,7 @@ static int nvme_submit_and_wait(nvme_dev_t *d,
 	*sq_tail = tail;
 	nvme_ring_sq_db(d, qid, tail);
 
-	for (int t = 0; t < NVME_TIMEOUT_MS * 2000; t++) {
+	for (int t = 0; t < NVME_POLL_ITERATIONS; t++) {
 		nvme_cqe_t *e = &cq[*cq_head];
 		__asm__ volatile("" ::: "memory");
 		if (nvme_cqe_phase(e) == *cq_phase) {
@@ -223,10 +230,16 @@ static int nvme_submit_and_wait(nvme_dev_t *d,
 				}
 				return 0;
 			}
-			/* unexpected completion; continue polling */
+			/* With only one command in flight an unexpected completion
+			 * means queue ownership is unknown. Do not reuse its DMA
+			 * buffers or submit further commands without a reset. */
+			d->queue_failed = 1;
+			return -1;
 		}
 		asm volatile("pause");
 	}
+	/* A timed-out command may still complete DMA into the bounce buffer. */
+	d->queue_failed = 1;
 	return -1;
 }
 
@@ -401,7 +414,7 @@ static int nvme_readwrite_one(nvme_dev_t *d, uint64_t slba, void *buf512, int is
 static int nvme_rw(int device_id, uint32_t lba, void *buf, uint32_t sectors, int is_write) {
 	if (device_id < 0 || device_id >= DISK_MAX_DEVICES) return -1;
 	nvme_dev_t *d = &g_nvme[device_id];
-	if (!d->used) return -1;
+	if (!d->used || d->queue_failed) return -1;
 	if (sectors == 0) return 0;
 	if (!buf || lba >= d->sectors || sectors > d->sectors - lba) return -1;
 	if (d->lba_size != 512) return -1;
@@ -424,6 +437,21 @@ static int nvme_write(int device_id, uint32_t lba, const void *buf, uint32_t sec
 	return nvme_rw(device_id, lba, (void*)buf, sectors, 1);
 }
 
+static int nvme_flush(int device_id) {
+	if (device_id < 0 || device_id >= DISK_MAX_DEVICES)
+		return DISK_ERR_IO;
+
+	nvme_dev_t *device = &g_nvme[device_id];
+	if (!device->used || device->queue_failed)
+		return DISK_ERR_IO;
+
+	nvme_sqe_t command;
+	memset(&command, 0, sizeof(command));
+	command.cdw0 = NVME_NVM_OPC_FLUSH;
+	command.nsid = device->nsid;
+	return nvme_submit_and_wait(device, 0, &command, NULL) == 0 ? 0 : DISK_ERR_IO;
+}
+
 static int nvme_register_namespace(nvme_dev_t *dev, int ctrl_index) {
 	disk_ops_t *ops = (disk_ops_t*)kmalloc(sizeof(disk_ops_t));
 	if (!ops) return -1;
@@ -435,6 +463,7 @@ static int nvme_register_namespace(nvme_dev_t *dev, int ctrl_index) {
 	if (ops->name) strcpy((char*)ops->name, namebuf);
 	ops->read = nvme_read;
 	ops->write = nvme_write;
+	ops->flush = nvme_flush;
 
 	int id = disk_register(ops);
 	if (id < 0) {

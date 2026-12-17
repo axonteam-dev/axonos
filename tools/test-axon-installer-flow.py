@@ -42,6 +42,8 @@ case "$name" in
     sfdisk) cat > /partition-layout; touch /dev/sda1 ;;
     blockdev) [ "${TEST_FAIL_REREAD:-0}" = 0 ] || exit 1 ;;
     grub-install) [ "${TEST_FAIL_GRUB:-0}" = 0 ] || exit 1 ;;
+    umount)
+        [ "${TEST_FAIL_TARGET_UMOUNT:-0}" = 0 ] || [ "$1" != /mnt/axon-target ] || exit 1 ;;
 esac
 exit 0
 '''
@@ -95,4 +97,10 @@ for scenario in ({"TEST_FAIL_TARGET_MOUNT": "1"}, {"TEST_FAIL_GRUB": "1"}):
     result, calls, _, _ = run_case(scenario)
     assert result.returncode != 0 and "Done." not in result.stdout
     assert calls[-1] == "umount /mnt/axon-install-media", calls
+    target_unmounts = [call for call in calls if call == "umount /mnt/axon-target"]
+    assert len(target_unmounts) == (1 if "TEST_FAIL_GRUB" in scenario else 0), calls
+result, calls, _, _ = run_case({"TEST_FAIL_TARGET_UMOUNT": "1"})
+assert result.returncode != 0 and "Done." not in result.stdout
+assert calls.count("umount /mnt/axon-target") == 2, calls
+assert calls[-1] == "umount /mnt/axon-install-media", calls
 print("PASS: isolated installer flow and failure ordering (mock devices)")

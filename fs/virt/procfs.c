@@ -26,6 +26,7 @@
 #include <disk.h>
 #include <pci.h>
 #include <devfs.h>
+#include <fbdev.h>
 #include <vga.h>
 #include <pit.h>
 #include <loadavg.h>
@@ -173,7 +174,7 @@ static int procfs_build_root_dir(struct procfs_handle *h) {
     static const char *top[] = {
         "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems",
         "stat", "partitions", "cmdline", "sys", "bus", "tty", "ttydebug", "net", "scsi",
-        "keys", "mountinfo", "modules"
+        "keys", "mountinfo", "modules", "fb"
     };
     for (size_t ti = 0; ti < sizeof(top) / sizeof(top[0]); ti++) {
         const char *name = top[ti];
@@ -756,7 +757,7 @@ static ssize_t procfs_show_meminfo(char *buf, size_t size, void *priv) {
 	/* In the lab mode only, upper pages are also usable by user faults on a
 	 * single CPU. Clamp by actual free frame metadata; the kernel heap cannot
 	 * currently be converted to PMM frames and is not counted as available. */
-	if (pmm_ready() && smp_cpu_count() == 1) {
+	if (pmm_ready() && smp_single_cpu_execution()) {
 		uint64_t user_pages = (uint64_t)pmm_free_pages() +
 		                      (uint64_t)ramfs_high_page_free_pages();
 		uint64_t slots = (uint64_t)frame_free_slots();
@@ -1321,6 +1322,19 @@ ssize_t procfs_show_keys(char *buf, size_t size) {
     return (ssize_t)kb.used;
 }
 
+/* Linux /proc/fb lists registered framebuffers as "<index> <name>\n".
+ * fbdev publishes the same name through FBIOGET_FSCREENINFO and sysfs. */
+static ssize_t procfs_show_fb(char *buf, size_t cap) {
+    static const char line[] = "0 axonfb\n";
+    if (!buf || !cap || !fbdev_is_active())
+        return 0;
+    size_t n = sizeof(line) - 1;
+    if (n > cap)
+        n = cap;
+    memcpy(buf, line, n);
+    return (ssize_t)n;
+}
+
 /* Generate /proc plain-file body for file_id (meminfo/stat/mounts/...). */
 static ssize_t procfs_generate_plain(int file_id, char *buf, size_t cap) {
 	if (!buf || cap == 0) return 0;
@@ -1361,6 +1375,7 @@ static ssize_t procfs_generate_plain(int file_id, char *buf, size_t cap) {
 	if (file_id == 60) return procfs_net_snap_dhcp(buf, cap);
 	if (file_id == 61) return procfs_show_keys(buf, cap);
 	if (file_id == 62) return procfs_show_modules(buf, cap, NULL);
+	if (file_id == 63) return procfs_show_fb(buf, cap);
 	return 0;
 }
 
@@ -1581,6 +1596,15 @@ static int procfs_open(const char *path, struct fs_file **out_file) {
 		if (!slash) {
 			/* Could be pid dir or top-level file like meminfo/uptime */
 			/* Check for meminfo/uptime */
+			if (first_len == 2 && strncmp(p, "fb", 2) == 0) {
+				h->kind = 7; f->type = FS_TYPE_REG;
+				f->size = 0;
+				f->driver_private = h;
+				h->file_id = 63;
+				procfs_fill_kind7_cache(h, f);
+				*out_file = f;
+				return 0;
+			}
 			if (first_len == 7 && strncmp(p, "meminfo", 7) == 0) {
 				h->kind = 7; f->type = FS_TYPE_REG;
 				f->size = 0;

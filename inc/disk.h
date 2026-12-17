@@ -6,6 +6,11 @@
 #define DISK_MAX_DEVICES 16
 #define DISK_SECTOR_SIZE 512
 
+/* Linux-compatible errors returned by disk_flush(). */
+#define DISK_ERR_IO          (-5)
+#define DISK_ERR_BUSY        (-16)
+#define DISK_ERR_UNSUPPORTED (-95)
+
 /* Linux block majors used for /dev nodes and st_rdev. */
 #define DISK_MAJOR_SD   8   /* SCSI/SATA disks (sdX) */
 #define DISK_MAJOR_SR  11   /* SCSI CD-ROM (srN) */
@@ -16,12 +21,22 @@ typedef struct disk_ops {
 	int (*init)(void);
 	int (*read)(int device_id, uint32_t lba, void *buf, uint32_t sectors);
 	int (*write)(int device_id, uint32_t lba, const void *buf, uint32_t sectors);
+	/* 0 on success; negative errno on failure or unsupported operation. */
+	int (*flush)(int device_id);
 } disk_ops_t;
 
 int disk_register(disk_ops_t *ops);
 int disk_count(void);
 int disk_read_sectors(int device_id, uint32_t lba, void *buf, uint32_t sectors);
 int disk_write_sectors(int device_id, uint32_t lba, const void *buf, uint32_t sectors);
+int disk_flush(int device_id);
+/*
+ * Update part of a sector range without allowing another disk operation
+ * between the read and write. The caller supplies a scratch buffer of
+ * sectors * DISK_SECTOR_SIZE bytes.
+ */
+int disk_update_sectors(int device_id, uint32_t lba, void *scratch, uint32_t sectors,
+                        size_t offset, const void *data, size_t length);
 
 int disk_publish_sd(int device_id, uint32_t sectors);
 int disk_publish_sr(int device_id, uint32_t sectors);

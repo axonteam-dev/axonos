@@ -24,18 +24,39 @@ build. To use a legacy file explicitly, pass `CONFIG_FILE=config.cfg` or
 `CONFIG_FILE=config.production.cfg`. Unknown legacy settings and `m` values
 cause import to stop instead of silently changing the configuration.
 
-Kconfig currently exposes built-in boolean settings only. A narrow Linux 6.6
+Kconfig supports built-in boolean and selected module settings. A narrow Linux 6.6
 LTS x86-64 module ABI is available (`init_module`/`finit_module` for ET_REL
 `.ko` objects with a curated export table), but it is **not** compatibility with
 arbitrary Linux modules or drivers. Selecting an experimental option does not
 mean it is safe: SMP, high-memory paths and Intel framebuffer takeover remain
-experimental. The graphical menu requires an interactive
+experimental. SMP is disabled in the default and production configurations:
+enabling it can corrupt memory or data until remote TLB invalidation and other
+SMP synchronization are implemented. The graphical menu requires an interactive
 terminal; ordinary `make kernel` with an existing configuration does not require
 ncurses. Some historical settings have no current kernel consumer and are
 explicitly labelled as having no effect in the menu. This initial Kconfig
 integration does not yet omit all disabled drivers from the linked image.
 The bundled Kconfig host tools retain their GPL-2.0 licenses and are not linked
 into the Axon kernel; see `third_party/kconfig/README.axonos`.
+
+Existing `build/.config` files are not changed by the new defaults; explicitly
+disable experimental SMP in those configurations and rebuild. This does not
+make the kernel production-ready. Raw block-device `fsync` and `fdatasync`
+request a cache flush on supported AHCI, NVMe and SCSI devices. Filesystem
+data and metadata synchronization is not implemented for persistent
+filesystems, so those calls return `EOPNOTSUPP` there. RAMFS, tmpfs, and the
+RAM-backed live-root overlay accept `fsync`, but remain volatile. `sync` does
+not guarantee durable storage.
+Concurrent disk requests currently fail rather than wait when the shared I/O
+guard is busy. Do not rely on this kernel for persistent data without
+independent backups.
+
+On PVSCSI, command data uses a controller-owned bounce buffer. A timeout or
+unexpected completion quarantines the controller instead of reusing memory
+that may still be a DMA target; NVMe and LSI MPT likewise quarantine uncertain
+queues, and AHCI disables a port after a command error. These are fail-closed
+measures, not controller reset/recovery or a durability guarantee. The optional
+disposable QEMU block probe is documented in `tools/server-block-lab/README.md`.
 
 On Debian/Ubuntu:
 
@@ -51,10 +72,25 @@ uses a local initfs image and otherwise fails with an explicit error. There is
 no automatic download of unverified archives. Converting a CPIO image currently
 requires Docker or Podman (see `tools/mkinitfs-squashfs.sh`).
 
+After the first successful ISO build, the prepared `build/axonos.sfs` is reused
+when the staged Debian root, source initfs, preparation scripts, and included
+kernel module are unchanged. Rebuilding only the kernel therefore repacks the
+ISO without recompressing the root filesystem. The first build after upgrading
+to this cache still creates the archive once. To deliberately regenerate it,
+run `REBUILD_INITFS=1 make iso`. The cache is verified before use; changing
+`GLIBC_ROOTFS` or its contents also triggers a rebuild.
+
 To observe the kernel and active text console in a terminal without a QEMU
 monitor or attached host disk, run `make run-serial QEMU_ACCEL=`. The console
 mirrors output to COM1; it is not yet a serial login or a general capture of
 graphical framebuffer output. Stop QEMU with Ctrl-C.
+
+The Python QEMU lab runners show a GTK guest window when `DISPLAY` or
+`WAYLAND_DISPLAY` is set; without a desktop they run headless. They still
+capture serial output and close the test VM when it finishes. Override this
+with `AXON_QEMU_DISPLAY=none` for unattended runs or `AXON_QEMU_DISPLAY=sdl`
+when GTK is unavailable. This changes only QEMU's display, not which disks the
+test attaches.
 
 ```bash
 ./compile kernel                         # kernel only, no root filesystem

@@ -15,7 +15,8 @@
 #include <signal_abi.h>
 
 static int kernel_execve_into_mm(const char *path, const char *const argv[],
-                                 const char *const envp[], mm_t *resume_mm);
+                                 const char *const envp[], mm_t *resume_mm,
+                                 int *boot_mm_handed_off);
 #include <devfs.h>
 #include <pty.h>
 #include <gdt.h>
@@ -2166,7 +2167,8 @@ static int exec_prepare_layout_for_tid(uint64_t target_tid,
 static int try_exec_shebang(const char *resolved_path,
                             const char *orig_path,
                             const char *const argv[],
-                            const char *const envp[], mm_t *resume_mm) {
+                            const char *const envp[], mm_t *resume_mm,
+                            int *boot_mm_handed_off) {
     if (!resolved_path || !orig_path) return -1;
     struct fs_file *f = fs_open(resolved_path);
     if (!f) return -1;
@@ -2206,7 +2208,8 @@ static int try_exec_shebang(const char *resolved_path,
     for (int i = 1; i < argc; i++) nargv[p++] = argv[i];
     nargv[p] = NULL;
 
-    int rc = kernel_execve_into_mm(k_interp, nargv, envp, resume_mm);
+    int rc = kernel_execve_into_mm(k_interp, nargv, envp, resume_mm,
+                                   boot_mm_handed_off);
     kfree((void*)nargv);
     kfree(k_interp);
     if (k_arg) kfree(k_arg);
@@ -2224,7 +2227,7 @@ int kernel_execve_from_path(const char *path, const char *const argv[],
     if (!cur || cur->ring != 3)
         cur = thread_get_current_user();
     if (!cur)
-        return kernel_execve_into_mm(path, argv, envp, NULL);
+        return kernel_execve_into_mm(path, argv, envp, NULL, NULL);
 
     /* Drop Soft_COW fork marker before touching a new mm (vfork child). */
     cur->fork_child_user_rip = 0;
@@ -2285,7 +2288,7 @@ int kernel_execve_from_path(const char *path, const char *const argv[],
             (unsigned long long)(cur->tid ? cur->tid : 1),
             (unsigned long long)(new_mm->cr3 ? new_mm->cr3 : 0));
 
-    int rc = kernel_execve_into_mm(path, argv, envp, NULL);
+    int rc = kernel_execve_into_mm(path, argv, envp, NULL, NULL);
     if (rc != 0) {
         if (cur->mm_ptemplate) {
             mm_release(cur->mm_ptemplate);
@@ -2405,11 +2408,14 @@ static int kernel_execve_init_on_safe_stack(const char *path, const char *const 
     caller->mm = new_mm;
     mm_switch(new_mm);
 
-    int rc = kernel_execve_into_mm(path, argv, envp, old_mm ? old_mm : mm_kernel());
+    int handed_off = 0;
+    int rc = kernel_execve_into_mm(path, argv, envp,
+                                   old_mm ? old_mm : mm_kernel(), &handed_off);
 
     caller->mm = old_mm;
     mm_switch(old_mm ? old_mm : mm_kernel());
-    mm_release(new_mm);
+    if (!handed_off)
+        mm_release(new_mm);
     return rc;
 }
 
@@ -2450,7 +2456,8 @@ int kernel_execve_init_from_path(const char *path, const char *const argv[],
 }
 
 static int kernel_execve_into_mm(const char *path, const char *const argv[],
-                                 const char *const envp[], mm_t *resume_mm) {
+                                 const char *const envp[], mm_t *resume_mm,
+                                 int *boot_mm_handed_off) {
     if (!path) return -1;
     /* IMPORTANT:
        Symlinks are resolved by VFS (`fs_open()` does it via `fs_resolve_symlinks()`).
@@ -2499,7 +2506,9 @@ static int kernel_execve_into_mm(const char *path, const char *const argv[],
     if (r == -2) {
         return r;
     }
-    if (r != 0) return try_exec_shebang(curpath, path, argv, envp, resume_mm);
+    if (r != 0)
+        return try_exec_shebang(curpath, path, argv, envp, resume_mm,
+                                boot_mm_handed_off);
 
     {
         thread_t *tr = thread_get_current_user();
@@ -2974,11 +2983,16 @@ static int kernel_execve_into_mm(const char *path, const char *const argv[],
         /* The loader's boot stack lives in the compressed stub at 0x08xxxxxx,
          * inside the mmap window. Do not resume it on init's mm: ld.so can
          * replace that VA, and an init fault then double-faults in the context
-         * switch back to the kernel caller. The wrapper keeps its new_mm ref
-         * until this caller resumes; ut owns a separate retained reference. */
+         * switch back to the kernel caller. The user thread owns its own mm
+         * reference, so release the bootstrap reference after switching away. */
         if (caller && resume_mm) {
+            mm_t *boot_mm = caller->mm;
             caller->mm = resume_mm;
             mm_switch(resume_mm);
+            if (boot_mm_handed_off) {
+                *boot_mm_handed_off = 1;
+                mm_release(boot_mm);
+            }
         }
         /* Now make the new user thread runnable. */
         thread_unblock((int)ut->tid);

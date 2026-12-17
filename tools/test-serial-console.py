@@ -28,7 +28,9 @@ def main():
         parser.error("ovmf-code and ovmf-vars must be supplied together")
     command = ["qemu-system-x86_64", "-machine", "pc,accel=tcg",
                "-m", "2048", "-smp", str(args.smp), "-cdrom", str(args.iso),
-               "-boot", "d", "-display", "none", "-monitor", "none",
+               "-boot", "d", "-display", os.environ.get("AXON_QEMU_DISPLAY", "gtk" if
+                   (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "none"),
+               "-monitor", "none",
                "-serial", "stdio", "-nic", "none", "-no-reboot",
                "-no-shutdown"]
     firmware = "BIOS"

@@ -2,6 +2,7 @@
 """Boot a built image and SquashFS in diskless BIOS QEMU; capture VGA and serial."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,7 +43,9 @@ def main():
     subprocess.run(["grub-mkrescue", "-o", str(iso), str(out / "iso")], check=True)
     proc = subprocess.Popen(
         ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", "2048",
-         "-cdrom", str(iso), "-boot", "d", "-display", "none",
+         "-cdrom", str(iso), "-boot", "d", "-display",
+         os.environ.get("AXON_QEMU_DISPLAY", "gtk" if
+             (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "none"),
          "-serial", "file:" + str(serial), "-monitor", "stdio",
          "-no-reboot", "-no-shutdown"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

@@ -164,6 +164,31 @@ static int ov_is_upper_file(struct fs_file *inner)
     return 1;
 }
 
+/* Only the built-in RAM upper has a known no-op sync. An explicitly
+ * configured upper may be persistent and must not report false durability. */
+static int overlay_sync(struct fs_file *file)
+{
+    struct overlay_file_handle *handle;
+    struct fs_driver *ramfs = ramfs_get_driver();
+
+    if (!file || !file->driver_private)
+        return -EINVAL;
+    if (!ramfs || ov_upper() != ramfs)
+        return -EOPNOTSUPP;
+
+    handle = (struct overlay_file_handle *)file->driver_private;
+    if (handle->layer == OV_LAYER_MERGED_DIR)
+        return 0;
+    if (!handle->inner)
+        return -EINVAL;
+    if (handle->layer == OV_LAYER_LOWER)
+        return 0; /* The squashfs lower layer is immutable. */
+    if (handle->layer != OV_LAYER_UPPER ||
+        handle->inner->fs_private != ramfs->driver_data)
+        return -EOPNOTSUPP;
+    return fs_sync_file(handle->inner);
+}
+
 /* True if path is a directory on squashfs lower (merged view without upper). */
 static int ov_lower_is_dir(const char *path)
 {
@@ -716,19 +741,18 @@ static int overlay_mkdir(const char *path)
         if (ramfs_remove(path) != 0)
             return -1;
     }
-    /* Already a directory in the merged view → EEXIST (Linux). */
+    /* Any existing dentry, including a symlink, makes mkdir fail with EEXIST. */
     {
         struct fs_file *chk = NULL;
         if (ov_upper_open(path, &chk) == 0) {
-            int is_dir = (chk->type == FS_TYPE_DIR);
             ov_release_inner(chk);
-            return is_dir ? -4 : -3; /* EEXIST / ENOTDIR */
-        }
-        /* A whiteout made the lower directory absent from the merged view.
-         * Recreating it must create an upper directory, not return EEXIST
-         * after merely removing the whiteout (apk hook directory reuse). */
-        if (!was_whiteout && ov_lower_is_dir(path))
             return -4;
+        }
+        /* A whiteout makes the lower dentry absent from the merged view. */
+        if (!was_whiteout && squashfs_open_path(path, &chk) == 0) {
+            ov_release_inner(chk);
+            return -4;
+        }
     }
     if (ov_ensure_parent_upper(path) != 0)
         return -2; /* ENOENT — parent missing in merged view */
@@ -1255,6 +1279,7 @@ int overlayfs_register(void)
     overlay_ops.read = overlay_read;
     overlay_ops.write = overlay_write;
     overlay_ops.release = overlay_release;
+    overlay_ops.sync = overlay_sync;
     overlay_ops.chmod = overlay_chmod;
     overlay_ops.link = overlay_link;
     overlay_ops.rename = overlay_rename;

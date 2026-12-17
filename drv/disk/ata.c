@@ -61,6 +61,8 @@
 #define ATA_CMD_IDENTIFY    0xEC
 #define ATA_CMD_READ_PIO    0x20
 #define ATA_CMD_WRITE_PIO   0x30
+#define ATA_CMD_FLUSH_CACHE 0xE7
+#define ATA_CMD_FLUSH_CACHE_EXT 0xEA
 
 typedef struct {
 	uint16_t io_base;
@@ -68,6 +70,7 @@ typedef struct {
 	int is_slave; /* 0 = master, 1 = slave */
 	char model[41];
 	int exists;
+	uint8_t flush_command;
 } ata_device_t;
 
 /* indexed by disk registration id */
@@ -319,8 +322,52 @@ static int ata_pio_write(int device_id, uint32_t lba, const void *buf, uint32_t 
 	return 0;
 }
 
+/* Called under the disk layer's I/O serialization. Once issued, do not abort
+ * on a keyboard event: the device owns the channel until it completes. */
+static int ata_pio_flush(int device_id) {
+	if (device_id < 0 || device_id >= ata_device_count)
+		return DISK_ERR_IO;
+	ata_device_t *dev = &ata_devices[device_id];
+	if (!dev->exists)
+		return DISK_ERR_IO;
+	if (!dev->flush_command)
+		return DISK_ERR_UNSUPPORTED;
+	if (ata_wait_ready(dev->io_base, dev->ctrl_base, 500) != 0)
+		return DISK_ERR_IO;
+	outb(ATA_REG_DEVSEL(dev->io_base), 0xE0 | (dev->is_slave ? 0x10 : 0));
+	ata_io_delay(dev->ctrl_base);
+	if (ata_wait_ready(dev->io_base, dev->ctrl_base, 500) != 0)
+		return DISK_ERR_IO;
+	uint8_t status = inb(ATA_REG_STATUS(dev->io_base));
+	if (status == 0 || status == 0xff || (status & (ATA_SR_BSY | ATA_SR_DRQ)))
+		return DISK_ERR_IO;
+	outb(ATA_REG_COMMAND(dev->io_base), dev->flush_command);
+	ata_io_delay(dev->ctrl_base);
+	for (int i = 0; i < 500000; i++) {
+		status = inb(ATA_REG_STATUS(dev->io_base));
+		if (status == 0 || status == 0xff)
+			return DISK_ERR_IO;
+		if (!(status & ATA_SR_BSY))
+			return (status & (ATA_SR_DRQ | ATA_SR_DF | ATA_SR_ERR)) ?
+				DISK_ERR_IO : 0;
+		ata_io_delay(dev->ctrl_base);
+	}
+	return DISK_ERR_IO;
+}
+
+static uint8_t ata_flush_command_from_ident(uint16_t command_set) {
+	/* IDENTIFY word 83 is valid only when bits 15:14 are 01. */
+	if ((command_set & 0xC000u) != 0x4000u)
+		return 0;
+	if (command_set & (1u << 13))
+		return ATA_CMD_FLUSH_CACHE_EXT;
+	if (command_set & (1u << 12))
+		return ATA_CMD_FLUSH_CACHE;
+	return 0;
+}
+
 /* Register discovered ATA device into disk layer and remember mapping */
-static void ata_register_device(uint16_t io_base, uint16_t ctrl_base, int is_slave, const char *model, uint32_t sectors) {
+static void ata_register_device(uint16_t io_base, uint16_t ctrl_base, int is_slave, const char *model, uint32_t sectors, uint16_t command_set) {
 	disk_ops_t *ops = (disk_ops_t *)kmalloc(sizeof(disk_ops_t));
 	if (!ops) return;
 	memset(ops, 0, sizeof(*ops));
@@ -331,6 +378,7 @@ static void ata_register_device(uint16_t io_base, uint16_t ctrl_base, int is_sla
 	ops->init = NULL;
 	ops->read = ata_pio_read;
 	ops->write = ata_pio_write;
+	ops->flush = ata_pio_flush;
 
 	int id = disk_register(ops);
 	if (id < 0) {
@@ -347,6 +395,7 @@ static void ata_register_device(uint16_t io_base, uint16_t ctrl_base, int is_sla
 	ata_devices[id].io_base = io_base;
 	ata_devices[id].ctrl_base = ctrl_base;
 	ata_devices[id].is_slave = is_slave;
+	ata_devices[id].flush_command = ata_flush_command_from_ident(command_set);
 	ata_devices[id].exists = 1;
 	strncpy(ata_devices[id].model, model, sizeof(ata_devices[id].model)-1);
 	ata_devices[id].model[sizeof(ata_devices[id].model)-1] = '\0';
@@ -496,7 +545,7 @@ void ata_dma_init(void) {
 					/* fallback to LBA28 words 60..61 */
 					sectors = (uint32_t)identbuf[60] | ((uint32_t)identbuf[61] << 16);
 				}
-				ata_register_device(channels[ch].io_base, channels[ch].ctrl_base, sl, model, sectors);
+				ata_register_device(channels[ch].io_base, channels[ch].ctrl_base, sl, model, sectors, identbuf[83]);
 			} else {
 				/* If IDENTIFY DEVICE failed, let ATAPI module probe/register packet device. */
 				(void)atapi_try_register_device(channels[ch].io_base, channels[ch].ctrl_base, sl);

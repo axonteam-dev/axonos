@@ -734,6 +734,13 @@ struct fs_driver *fs_get_file_driver(const struct fs_file *file) {
         return NULL;
 }
 
+int fs_sync_file(struct fs_file *file) {
+        struct fs_driver *driver = fs_get_file_driver(file);
+        if (!driver || !driver->ops || !driver->ops->sync)
+                return -95; /* EOPNOTSUPP */
+        return driver->ops->sync(file);
+}
+
 int fs_open_truncate_is_noop(const struct fs_file *file) {
         if (!file) return 0;
         for (int i = 0; i < g_drivers_count; i++) {

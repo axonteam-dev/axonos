@@ -336,6 +336,7 @@ void pagecache_invalidate(uint64_t backing_id, uint64_t new_generation)
     unsigned long irqf;
     int i;
     int n_dsm = 0, n_drop = 0, n_keep = 0, n_restamp = 0;
+    struct pagecache_ent *restamped = NULL;
 
     if (!backing_id)
         return;
@@ -347,11 +348,15 @@ void pagecache_invalidate(uint64_t backing_id, uint64_t new_generation)
             if (e->backing_id == backing_id) {
                 if (e->dsm) {
                     n_dsm++;
-                    if (new_generation) {
+                    if (new_generation && e->generation != new_generation) {
+                        *pp = e->next;
                         e->generation = new_generation;
+                        e->next = restamped;
+                        restamped = e;
                         n_restamp++;
+                    } else {
+                        pp = &e->next;
                     }
-                    pp = &e->next;
                 } else if (frame_refcount(e->pa) == 1u) {
                     n_drop++;
                     *pp = e->next;
@@ -361,16 +366,29 @@ void pagecache_invalidate(uint64_t backing_id, uint64_t new_generation)
                     kfree(e);
                 } else {
                     n_keep++;
-                    if (new_generation) {
+                    if (new_generation && e->generation != new_generation) {
+                        *pp = e->next;
                         e->generation = new_generation;
+                        e->next = restamped;
+                        restamped = e;
                         n_restamp++;
+                    } else {
+                        pp = &e->next;
                     }
-                    pp = &e->next;
                 }
             } else {
                 pp = &e->next;
             }
         }
+    }
+    /* Generation participates in pc_hash. Reinsert only after scanning all
+     * buckets so moved entries are neither lost nor visited a second time. */
+    while (restamped) {
+        struct pagecache_ent *e = restamped;
+        unsigned b = pc_hash(e->backing_id, e->generation, e->page_index);
+        restamped = e->next;
+        e->next = g_pc_bucket[b];
+        g_pc_bucket[b] = e;
     }
     release_irqrestore(&g_pc_lock, irqf);
     /*

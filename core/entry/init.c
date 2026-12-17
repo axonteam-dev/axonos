@@ -87,6 +87,7 @@ static int boot_wants_systemd;
 /* Persistent install: axon.root=/dev/sdXN from the bootloader command line.
  * Empty means boot the live initfs as before. */
 static char axon_root_dev[64];
+static int axon_root_requested;
 
 extern uint8_t _end[]; /* kernel end symbol from linker */
 extern const char nss_dns_so_blob_start[];
@@ -460,14 +461,28 @@ static void ramfs_install_libnss_dns(void)
         size_t dns_len = (size_t)(nss_dns_so_blob_end - nss_dns_so_blob_start);
         size_t files_len = (size_t)(nss_files_so_blob_end - nss_files_so_blob_start);
         int u_files, u_dns_ma;
+        char lib_target[32];
+        ssize_t lib_target_len = vfs_readlink("/lib", lib_target, sizeof(lib_target) - 1);
+        int merged_lib = 0;
 
-        (void)ramfs_mkdir("/lib");
-        (void)ramfs_mkdir("/lib/x86_64-linux-gnu");
+        if (lib_target_len >= 0) {
+                lib_target[lib_target_len] = '\0';
+                merged_lib = strcmp(lib_target, "usr/lib") == 0 ||
+                             strcmp(lib_target, "/usr/lib") == 0;
+        }
 
-        u_files = fs_unlink("/lib/x86_64-linux-gnu/libnss_files.so.2");
-        u_dns_ma = fs_unlink("/lib/x86_64-linux-gnu/libnss_dns.so.2");
-        (void)fs_unlink("/lib/libnss_files.so.2");
-        (void)fs_unlink("/lib/libnss_dns.so.2");
+        /* Do not shadow a merged-/usr symlink with a RAMFS directory. */
+        if (!merged_lib) {
+                (void)ramfs_mkdir("/lib");
+                (void)ramfs_mkdir("/lib/x86_64-linux-gnu");
+        }
+
+        u_files = merged_lib ? 0 : fs_unlink("/lib/x86_64-linux-gnu/libnss_files.so.2");
+        u_dns_ma = merged_lib ? 0 : fs_unlink("/lib/x86_64-linux-gnu/libnss_dns.so.2");
+        if (!merged_lib) {
+                (void)fs_unlink("/lib/libnss_files.so.2");
+                (void)fs_unlink("/lib/libnss_dns.so.2");
+        }
         (void)fs_unlink("/usr/lib/x86_64-linux-gnu/libnss_files.so.2");
         (void)fs_unlink("/usr/lib/x86_64-linux-gnu/libnss_dns.so.2");
 
@@ -476,10 +491,12 @@ static void ramfs_install_libnss_dns(void)
          * (no NEEDED libc) so static busybox can dlopen them.
          */
         if (files_len) {
-                (void)ramfs_write_blob("/lib/x86_64-linux-gnu/libnss_files.so.2",
-                                                           nss_files_so_blob_start, files_len);
-                (void)ramfs_write_blob("/lib/libnss_files.so.2",
-                                                           nss_files_so_blob_start, files_len);
+                if (!merged_lib) {
+                        (void)ramfs_write_blob("/lib/x86_64-linux-gnu/libnss_files.so.2",
+                                                            nss_files_so_blob_start, files_len);
+                        (void)ramfs_write_blob("/lib/libnss_files.so.2",
+                                                            nss_files_so_blob_start, files_len);
+                }
                 (void)ramfs_mkdir("/usr");
                 (void)ramfs_mkdir("/usr/lib");
                 (void)ramfs_mkdir("/usr/lib/x86_64-linux-gnu");
@@ -487,10 +504,12 @@ static void ramfs_install_libnss_dns(void)
                                                            nss_files_so_blob_start, files_len);
         }
         if (dns_len) {
-                (void)ramfs_write_blob("/lib/x86_64-linux-gnu/libnss_dns.so.2",
-                                                           nss_dns_so_blob_start, dns_len);
-                (void)ramfs_write_blob("/lib/libnss_dns.so.2",
-                                                           nss_dns_so_blob_start, dns_len);
+                if (!merged_lib) {
+                        (void)ramfs_write_blob("/lib/x86_64-linux-gnu/libnss_dns.so.2",
+                                                            nss_dns_so_blob_start, dns_len);
+                        (void)ramfs_write_blob("/lib/libnss_dns.so.2",
+                                                            nss_dns_so_blob_start, dns_len);
+                }
                 (void)ramfs_write_blob("/usr/lib/x86_64-linux-gnu/libnss_dns.so.2",
                                                            nss_dns_so_blob_start, dns_len);
         }
@@ -1010,6 +1029,7 @@ static void boot_parse_root_option(const char *cmdline, size_t len)
                         kl = 10;
                 else
                         continue;
+                axon_root_requested = 1;
                 size_t j = i + kl;
                 while (j < len && cmdline[j] && cmdline[j] != ' ' &&
                        cmdline[j] != '\t' && cmdline[j] != '\n' &&
@@ -1023,6 +1043,248 @@ static void boot_parse_root_option(const char *cmdline, size_t len)
                 memcpy(axon_root_dev, cmdline + i + kl, n);
                 axon_root_dev[n] = '\0';
         }
+}
+
+static uint32_t boot_le32(const uint8_t *p)
+{
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+               ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t boot_le64(const uint8_t *p)
+{
+        return (uint64_t)boot_le32(p) | ((uint64_t)boot_le32(p + 4) << 32);
+}
+
+static int boot_text_equal_nocase(const char *a, const char *b, size_t n)
+{
+        if (!a || !b)
+                return 0;
+        for (size_t i = 0; i < n; i++) {
+                unsigned char ca = (unsigned char)a[i];
+                unsigned char cb = (unsigned char)b[i];
+                if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+                if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+                if (ca != cb)
+                        return 0;
+                if (!ca)
+                        return 0;
+        }
+        return 1;
+}
+
+static int boot_guid_equal_text(const uint8_t *guid, const char *text)
+{
+        char formatted[40];
+        static const char hex[] = "0123456789abcdef";
+        char *p = formatted;
+
+        if (!guid || !text)
+                return 0;
+        for (int i = 0; i < 16; i++) {
+                int src;
+                if (i == 4 || i == 6 || i == 8 || i == 10)
+                        *p++ = '-';
+                src = (i == 0) ? 3 : (i == 1) ? 2 : (i == 2) ? 1 : (i == 3) ? 0
+                    : (i == 4) ? 5 : (i == 5) ? 4
+                    : (i == 6) ? 7 : (i == 7) ? 6
+                    : i;
+                p[0] = hex[(guid[src] >> 4) & 15];
+                p[1] = hex[guid[src] & 15];
+                p += 2;
+        }
+        *p = '\0';
+        if (strlen(text) == 36)
+                return boot_text_equal_nocase(formatted, text, 36);
+        return 0;
+}
+
+static int boot_read_ext2_uuid(int device_id, uint32_t start_lba,
+                                char out[37])
+{
+        uint8_t sb[1024];
+        static const char hex[] = "0123456789abcdef";
+
+        if (disk_read_sectors(device_id, start_lba + 2, sb, 2) != 0)
+                return -1;
+        if (sb[0x38] != 0x53 || sb[0x39] != 0xef)
+                return -1;
+        char *p = out;
+        const uint8_t *uuid = sb + 104;
+        for (int i = 0; i < 16; i++) {
+                if (i == 4 || i == 6 || i == 8 || i == 10)
+                        *p++ = '-';
+                *p++ = hex[uuid[i] >> 4];
+                *p++ = hex[uuid[i] & 15];
+        }
+        *p = '\0';
+        return 0;
+}
+
+static int boot_read_fat_uuid(int device_id, uint32_t start_lba,
+                              char out[13])
+{
+        uint8_t boot[512];
+        uint16_t serial;
+
+        if (disk_read_sectors(device_id, start_lba, boot, 1) != 0)
+                return -1;
+        if (boot[510] != 0x55 || boot[511] != 0xaa)
+                return -1;
+        serial = (uint16_t)(boot[39] | ((uint16_t)boot[40] << 8));
+        (void)serial;
+        snprintf(out, 13, "%02X%02X-%02X%02X",
+                 boot[42], boot[43], boot[40], boot[39]);
+        if (boot[39] == 0 && boot[40] == 0 && boot[41] == 0 && boot[42] == 0)
+                return -1;
+        return 0;
+}
+
+static int boot_gpt_part_match(int device_id, uint32_t start_lba,
+                               uint32_t sectors, const char *kind,
+                               const char *value)
+{
+        uint8_t hdr[512], *ents = NULL;
+        uint64_t part_lba;
+        uint32_t part_count, ent_sz, nsec, bytes, i;
+
+        if (disk_read_sectors(device_id, 1, hdr, 1) != 0)
+                return 0;
+        if (memcmp(hdr, "EFI PART", 8) != 0)
+                return 0;
+        part_lba = boot_le64(hdr + 72);
+        part_count = boot_le32(hdr + 80);
+        ent_sz = boot_le32(hdr + 84);
+        if (part_lba < 2 || part_count == 0 || part_count > 128 || ent_sz < 128 || ent_sz > 512)
+                return 0;
+        bytes = part_count * ent_sz;
+        nsec = (bytes + 511u) / 512u;
+        if (nsec == 0 || nsec > 32)
+                return 0;
+        ents = kmalloc(nsec * 512u);
+        if (!ents)
+                return 0;
+        if (disk_read_sectors(device_id, (uint32_t)part_lba, ents, nsec) != 0) {
+                kfree(ents);
+                return 0;
+        }
+        for (i = 0; i < part_count; i++) {
+                const uint8_t *e = ents + i * ent_sz;
+                uint64_t first = boot_le64(e + 32);
+                uint64_t last = boot_le64(e + 40);
+
+                if (first != start_lba || first > last)
+                        continue;
+                if (strcmp(kind, "PARTUUID") == 0 && boot_guid_equal_text(e + 16, value)) {
+                        kfree(ents);
+                        return 1;
+                }
+                if (strcmp(kind, "PARTLABEL") == 0) {
+                        char label[37];
+                        size_t j, k;
+                        for (j = 0, k = 0; j < 36 && k < 72; j++, k += 2) {
+                                uint16_t c = (uint16_t)e[56 + k] |
+                                             ((uint16_t)e[57 + k] << 8);
+                                if (!c)
+                                        break;
+                                if (c > 0xff)
+                                        c = '?';
+                                label[j] = (char)c;
+                        }
+                        label[j] = '\0';
+                        if (strcmp(label, value) == 0) {
+                                kfree(ents);
+                                return 1;
+                        }
+                }
+        }
+        kfree(ents);
+        (void)sectors;
+        return 0;
+}
+
+static int boot_resolve_root_identifier(const char *value)
+{
+        char name[40];
+        int count = devfs_block_count();
+
+        if (!value)
+                return -1;
+        if (strncmp(value, "/dev/", 5) == 0)
+                return devfs_get_block_geom(value, NULL, NULL, NULL) == 0 ? 0 : -1;
+
+        for (int i = 0; i < count; i++) {
+                int device_id = -1;
+                uint32_t start_lba = 0, sectors = 0;
+
+                if (devfs_block_get(i, name, sizeof(name), &device_id, &sectors) != 0)
+                        continue;
+                char path[64];
+                if (name[0] == '/')
+                        snprintf(path, sizeof(path), "%s", name);
+                else
+                        snprintf(path, sizeof(path), "/dev/%s", name);
+                if (devfs_get_block_geom(path, &device_id, &start_lba, &sectors) != 0)
+                        continue;
+
+                if (strncmp(value, "PARTUUID=", 9) == 0) {
+                        if (boot_gpt_part_match(device_id, start_lba, sectors,
+                                                "PARTUUID", value + 9)) {
+                                strncpy(axon_root_dev, path, sizeof(axon_root_dev) - 1);
+                                axon_root_dev[sizeof(axon_root_dev) - 1] = '\0';
+                                return 0;
+                        }
+                } else if (strncmp(value, "PARTLABEL=", 10) == 0) {
+                        if (boot_gpt_part_match(device_id, start_lba, sectors,
+                                                "PARTLABEL", value + 10)) {
+                                strncpy(axon_root_dev, path, sizeof(axon_root_dev) - 1);
+                                axon_root_dev[sizeof(axon_root_dev) - 1] = '\0';
+                                return 0;
+                        }
+                } else if (strncmp(value, "UUID=", 5) == 0) {
+                        char uuid[37];
+                        if (boot_read_ext2_uuid(device_id, start_lba, uuid) == 0 &&
+                            boot_text_equal_nocase(uuid, value + 5, 36) && strlen(value + 5) == 36) {
+                                strncpy(axon_root_dev, path, sizeof(axon_root_dev) - 1);
+                                axon_root_dev[sizeof(axon_root_dev) - 1] = '\0';
+                                return 0;
+                        }
+                        char fat_uuid[13];
+                        if (boot_read_fat_uuid(device_id, start_lba, fat_uuid) == 0 &&
+                            boot_text_equal_nocase(fat_uuid, value + 5, 12) && strlen(value + 5) == 12) {
+                                strncpy(axon_root_dev, path, sizeof(axon_root_dev) - 1);
+                                axon_root_dev[sizeof(axon_root_dev) - 1] = '\0';
+                                return 0;
+                        }
+                } else if (strncmp(value, "LABEL=", 6) == 0) {
+                        char sb[1024];
+                        if (disk_read_sectors(device_id, start_lba + 2, (uint8_t *)sb, 2) == 0 &&
+                            sb[0x38] == 0x53 && sb[0x39] == 0xef) {
+                                char label[17];
+                                memcpy(label, sb + 120, 16);
+                                label[16] = '\0';
+                                for (int j = 0; j < 16; j++) if (label[j] == ' ') label[j] = '\0';
+                                if (strcmp(label, value + 6) == 0) {
+                                        strncpy(axon_root_dev, path, sizeof(axon_root_dev) - 1);
+                                        axon_root_dev[sizeof(axon_root_dev) - 1] = '\0';
+                                        return 0;
+                                }
+                        }
+                        uint8_t fat[512];
+                        if (disk_read_sectors(device_id, start_lba, fat, 1) == 0) {
+                                char label[12];
+                                memcpy(label, fat + 71, 11);
+                                label[11] = '\0';
+                                for (int j = 10; j >= 0 && label[j] == ' '; j--) label[j] = '\0';
+                                if (strcmp(label, value + 6) == 0) {
+                                        strncpy(axon_root_dev, path, sizeof(axon_root_dev) - 1);
+                                        axon_root_dev[sizeof(axon_root_dev) - 1] = '\0';
+                                        return 0;
+                                }
+                        }
+                }
+        }
+        return -1;
 }
 
 static void boot_select_init(uint32_t magic, uint64_t info)
@@ -1050,6 +1312,9 @@ static void boot_select_init(uint32_t magic, uint64_t info)
                         if (n < len && strstr(cmdline, "axon.init=systemd"))
                                 boot_wants_systemd = 1;
                         boot_parse_root_option(cmdline, n);
+                        if (axon_root_requested && axon_root_dev[0] &&
+                            boot_resolve_root_identifier(axon_root_dev) != 0)
+                                axon_root_dev[0] = '\0';
                 }
                 if (size > UINT32_MAX - 7u)
                         break;
@@ -1057,35 +1322,68 @@ static void boot_select_init(uint32_t magic, uint64_t info)
         }
 }
 
-#ifdef EXT2_SUPPORT
-/* Replace the live ramfs/overlay root with the persistent ext2 filesystem
- * named by axon.root=. Returns 0 on success; on any failure the live root
- * stays mounted so the machine still boots into the familiar live image. */
+/* Replace the live ramfs/overlay root with a persistent block filesystem.
+ * Probe enabled filesystem drivers and never fall back after an explicit root. */
 static int boot_mount_disk_root(void)
 {
         int dev_id = -1;
         uint32_t start_lba = 0, sectors = 0;
-        struct fs_driver *old_root, *ext2_drv;
+        struct fs_driver *old_root, *disk_drv = NULL;
+        const char *fs_name = "unknown";
         int unmounted = 0;
 
         if (!axon_root_dev[0])
-                return -1;                          /* normal live boot */
+                return -1;
         if (devfs_get_block_geom(axon_root_dev, &dev_id, &start_lba, &sectors) != 0) {
                 klogprintf("boot: disk root %s: block device not found\n", axon_root_dev);
                 return -1;
         }
-        if (ext2_probe_and_mount_geom(dev_id, start_lba, sectors) != 0) {
-                klogprintf("boot: disk root %s: ext2 probe failed, keeping live root\n",
-                           axon_root_dev);
+#ifdef EXT2_SUPPORT
+        if (ext2_probe_and_mount_geom(dev_id, start_lba, sectors) == 0) {
+                disk_drv = ext2_get_driver();
+                fs_name = "ext2";
+        }
+#endif
+#ifdef FAT32_SUPPORT
+        if (!disk_drv && fat32_probe_and_mount_geom(dev_id, start_lba) == 0) {
+                disk_drv = fat32_get_driver();
+                fs_name = "fat32";
+        }
+#endif
+#ifdef MINIX_SUPPORT
+        if (!disk_drv && minix_probe_and_mount_geom(dev_id, start_lba) == 0) {
+                disk_drv = minix_get_driver();
+                fs_name = "minix";
+        }
+#endif
+#ifdef ISO9660_SUPPORT
+        if (!disk_drv && isofs_probe_and_mount(dev_id, start_lba, sectors) == 0) {
+                disk_drv = isofs_get_driver();
+                fs_name = "iso9660";
+        }
+#endif
+        if (!disk_drv) {
+                klogprintf("boot: disk root %s: supported filesystem probe failed\n", axon_root_dev);
                 return -1;
         }
-        ext2_drv = ext2_get_driver();
+
         old_root = fs_get_mount_driver_exact("/");
         if (fs_unmount("/") == 0)
                 unmounted = 1;
-        if (!unmounted || fs_mount("/", ext2_drv) != 0) {
+        if (!unmounted || fs_mount("/", disk_drv) != 0) {
                 klogprintf("boot: disk root %s: failed to mount as /\n", axon_root_dev);
-                ext2_unmount_cleanup();
+#ifdef EXT2_SUPPORT
+                if (strcmp(fs_name, "ext2") == 0) ext2_unmount_cleanup();
+#endif
+#ifdef FAT32_SUPPORT
+                if (strcmp(fs_name, "fat32") == 0) fat32_unmount_cleanup();
+#endif
+#ifdef MINIX_SUPPORT
+                if (strcmp(fs_name, "minix") == 0) minix_unmount_cleanup();
+#endif
+#ifdef ISO9660_SUPPORT
+                if (strcmp(fs_name, "iso9660") == 0) isofs_unmount_cleanup();
+#endif
                 if (unmounted && old_root) {
                         (void)fs_mount("/", old_root);
                         (void)fs_mount_set_source("/", "initfs");
@@ -1093,10 +1391,25 @@ static int boot_mount_disk_root(void)
                 return -1;
         }
         fs_mount_set_source("/", axon_root_dev);
-        klogprintf("boot: disk root %s mounted as / (ext2)\n", axon_root_dev);
+        klogprintf("boot: disk root %s mounted as / (%s)\n", axon_root_dev, fs_name);
         return 0;
 }
+
+/* An explicitly requested persistent root must never silently become a
+ * volatile live root. Otherwise users can write data to the wrong filesystem
+ * after a missing disk, failed probe or failed mount. */
+static int boot_mount_requested_root(void)
+{
+        if (!axon_root_requested)
+                return 0;
+        if (!axon_root_dev[0])
+                return -1;
+#ifdef EXT2_SUPPORT
+        return boot_mount_disk_root();
+#else
+        return -1;
 #endif
+}
 
 /*
  * start_kernel() — the AxonOS analog of Linux init/main.c start_kernel().
@@ -2373,11 +2686,13 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
         klog_sync_varlog();
         boot_load_console_font();
 
-#ifdef EXT2_SUPPORT
-        /* Persistent install: swap the live root for ext2 on axon.root= before
-         * PID 1 starts. Failure leaves the live root in place. */
-        (void)boot_mount_disk_root();
-#endif
+        if (boot_mount_requested_root() != 0) {
+                kprintf("boot: fatal: requested root %s unavailable; refusing live fallback\n",
+                        axon_root_dev[0] ? axon_root_dev : "(invalid)");
+                klogprintf("boot: fatal: requested root %s unavailable; refusing live fallback\n",
+                           axon_root_dev[0] ? axon_root_dev : "(invalid)");
+                for (;;) asm volatile("cli; hlt" ::: "memory");
+        }
 
         // Prefer OpenRC (openrc-init) over BusyBox linuxrc; shell is last resort.
         if (boot_try_run_init() != 0) {

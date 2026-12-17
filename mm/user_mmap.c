@@ -17,6 +17,7 @@
 #include <fbdev.h>
 #include <string.h>
 #include <axonos.h>
+#include <smp.h>
 
 extern void kprintf(const char *fmt, ...);
 
@@ -217,6 +218,7 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
     int prot = (int)a3;
     int flags = (int)a4;
     int shared_mapping = (flags & MAP_SHARED) != 0;
+    int shared_anon = shared_mapping && (flags & MAP_ANONYMOUS);
     /* Linux: PROT_NONE (prot==0) is a pure VA reservation — no phys commit. */
     int prot_none = ((prot & 7) == 0);
 
@@ -253,6 +255,23 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
 
     thread_t *tcur = thread_get_current_user();
     if (!tcur) tcur = thread_current();
+    /*
+     * The eager shared-anon transaction below is non-sleeping. Ring-0 is not
+     * timer-preempted, so it is serialized against fork on a single executing
+     * CPU. Other CPUs need a common mmap/fork/PT lock and TLB shootdown, which
+     * do not exist yet; never silently create an unsafe mapping there.
+     */
+    if (shared_anon) {
+        mm_t *k = mm_kernel();
+        if ((flags & MAP_PRIVATE) ||
+            (flags & ~(MAP_ANONYMOUS | MAP_SHARED | MAP_FIXED |
+                       MAP_FIXED_NOREPLACE | MAP_IGNORABLE)))
+            return user_mm_ret_err(USER_MM_EINVAL);
+        if (!smp_single_cpu_execution() || !tcur || !tcur->mm || !k ||
+            !tcur->mm->pml4 || !k->pml4 ||
+            tcur->mm->pml4 == k->pml4)
+            return user_mm_ret_err(USER_MM_ENOMEM);
+    }
     /* Validate before MAP_FIXED can remove an existing mapping. */
     if (!(flags & MAP_ANONYMOUS) &&
         !user_mmap_fd_get(tcur ? tcur : cur, (int)(int64_t)a5))
@@ -541,7 +560,7 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
      * (filemap_fault). Eager fs_read of ~2MiB + frame_alloc made every
      * dynamic execve feel like ~1s.
      */
-    int mmap_vma_kind = (flags & MAP_SHARED) ?
+    int mmap_vma_kind = shared_anon ? USER_VMA_KIND_SHM_ANON : (flags & MAP_SHARED) ?
         USER_VMA_KIND_SHM : USER_VMA_KIND_MMAP;
     int reserve_only = 0;
     int file_lazy = 0;
@@ -615,6 +634,23 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
         if (!skip_file_pages &&
             user_mmap_install_file_pages(addr, len, top_limit) != 0)
             return user_mm_ret_err(USER_MM_EFAULT);
+    } else if (shared_anon) {
+        mm_t *share = tcur->mm_ptemplate ? tcur->mm_ptemplate : mm_kernel();
+        if (!share || !share->pml4 ||
+            mm_unmap_user_range(tcur->mm, share->pml4, addr, addr + len) != 0)
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        if (mm_make_private_range_bulk_zero_force(tcur->mm, addr, addr + len,
+                                                 share) != 0) {
+            /* The initial unmap made the affected PT paths exclusive; this
+             * drops every frame installed by a partially completed bulk call. */
+            (void)mm_unmap_user_range(tcur->mm, share->pml4, addr, addr + len);
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        }
+        /* In particular PROT_NONE must retain owned non-present PTEs for fork. */
+        if (user_map_mprotect_range(addr, addr + len, prot & 7) != 0) {
+            (void)mm_unmap_user_range(tcur->mm, share->pml4, addr, addr + len);
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        }
     } else if (user_mmap_install_pages(addr, len, top_limit, shared_mapping) != 0) {
         return user_mm_ret_err(USER_MM_EFAULT);
     }
@@ -723,6 +759,11 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
         if (user_vma_add_file(vtid, addr, len, prot & 7, mmap_vma_kind,
                               eager_file, eager_file_off) != 0)
             return user_mm_ret_err(USER_MM_ENOSPC);
+    } else if (shared_anon) {
+        if (user_vma_add_shared_anon(vtid, addr, len, prot & 7) != 0) {
+            (void)user_mmap_unmap_pages(tcur, addr, len);
+            return user_mm_ret_err(USER_MM_ENOSPC);
+        }
     } else if (user_vma_add(vtid, addr, len, prot & 7, mmap_vma_kind) != 0) {
         return user_mm_ret_err(USER_MM_ENOSPC);
     }
@@ -810,6 +851,14 @@ uint64_t user_syscall_mremap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a
         if (user_syscall_munmap((uint64_t)tail, drop) != 0)
             return user_mm_ret_err(USER_MM_ENOMEM);
         return (uint64_t)old_addr;
+    }
+
+    /* No backing object exists for sharing newly grown pages with fork peers,
+     * and the generic move path copies instead of moving the owned PTEs. */
+    if (old_kind == USER_VMA_KIND_SHM_ANON) {
+        if (old_file)
+            fs_file_free(old_file);
+        return user_mm_ret_err(USER_MM_ENOMEM);
     }
 
     uintptr_t top_limit = user_as_mmap_brk_top_limit(tcur);

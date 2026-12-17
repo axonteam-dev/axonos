@@ -15,6 +15,8 @@ enum {
     USER_VMA_KIND_SHM = 2,
     USER_VMA_KIND_MMAP_LAZY = 3,
     USER_VMA_KIND_ELF_LOAD = 4,
+    /* Eager, frame-owned anonymous MAP_SHARED; never identity faulted. */
+    USER_VMA_KIND_SHM_ANON = 5,
 };
 
 struct fs_file;
@@ -88,8 +90,10 @@ int user_vma_is_lazy_anon_page(uint64_t tid, uintptr_t va);
 int user_vma_fork_scrub_lazy_file(mm_t *child_mm, uint64_t from_tid);
 
 int user_vma_add(uint64_t tid, uintptr_t addr, size_t len, int prot, int kind);
+int user_vma_add_shared_anon(uint64_t tid, uintptr_t addr, size_t len, int prot);
 int user_vma_add_mm(mm_t *mm, uintptr_t addr, size_t len, int prot, int kind);
 int user_vma_is_shared_page_mm(mm_t *mm, uintptr_t va);
+int user_vma_is_shared_anon_page_mm(mm_t *mm, uintptr_t va);
 int user_vma_clone_mm(mm_t *dst, mm_t *src);
 int user_vma_can_unmap_range(uint64_t tid, uintptr_t addr, size_t len);
 int user_vma_unmap_range(uint64_t tid, uintptr_t addr, size_t len);

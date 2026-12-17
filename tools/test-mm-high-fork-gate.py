@@ -13,8 +13,8 @@ source = r'''
 typedef struct { int refcount; } mm_t;
 #if defined(AXON_EXPERIMENTAL_HIGH_USER_FRAMES) && AXON_EXPERIMENTAL_HIGH_USER_FRAMES && \
     defined(AXON_EXPERIMENTAL_HIGH_FORK) && AXON_EXPERIMENTAL_HIGH_FORK
-static int cpus = 1;
-static int smp_cpu_count(void) { return cpus; }
+static int single_cpu = 1;
+static int smp_single_cpu_execution(void) { return single_cpu; }
 #endif
 ''' + mm[start:end] + r'''
 int main(void) {
@@ -23,9 +23,9 @@ int main(void) {
 #if defined(AXON_EXPERIMENTAL_HIGH_USER_FRAMES) && AXON_EXPERIMENTAL_HIGH_USER_FRAMES && \
     defined(AXON_EXPERIMENTAL_HIGH_FORK) && AXON_EXPERIMENTAL_HIGH_FORK
     assert(mm_high_fork_allowed(&parent));
-    cpus = 2;
+    single_cpu = 0;
     assert(!mm_high_fork_allowed(&parent));
-    cpus = 1;
+    single_cpu = 1;
     parent.refcount = 2;
     assert(!mm_high_fork_allowed(&parent));
 #else

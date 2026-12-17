@@ -13,6 +13,9 @@ static io_request_t* pending_queue = NULL;
 static io_request_t* completed_queue = NULL;
 static spinlock_t io_lock;
 static int request_count = 0;
+/* Protected by io_lock; an operation removed from pending_queue is still
+ * outstanding until it has been published on completed_queue. */
+static int active_requests = 0;
 static int iothread_initialized = 0;
 
 // I/O поток
@@ -49,7 +52,10 @@ static void io_worker_thread(void) {
                 if (pending_queue) {
                         request = pending_queue;
                         pending_queue = pending_queue->next;
-                        if (request) request->next = NULL;
+                        if (request) {
+                                request->next = NULL;
+                                active_requests++;
+                        }
                 }
                 release_irqrestore(&io_lock, _flags);
 
@@ -61,6 +67,7 @@ static void io_worker_thread(void) {
                         // push to head is fine for completed; consumer takes specific id
                         request->next = completed_queue;
                         completed_queue = request;
+                        active_requests--;
                         release_irqrestore(&io_lock, _flags2);
                 } else {
                         // Нет запросов - уступаем квант
@@ -180,7 +187,7 @@ int iothread_pending(void) {
                 return 0;
         unsigned long _flags = 0;
         acquire_irqsave(&io_lock, &_flags);
-        int pending = (pending_queue != NULL);
+        int pending = (pending_queue != NULL || active_requests != 0);
         release_irqrestore(&io_lock, _flags);
         return pending;
 }

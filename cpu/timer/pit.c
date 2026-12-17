@@ -170,12 +170,25 @@ uint16_t pit_get_current_count() {
 
 // Sleep for specified number of milliseconds
 void pit_sleep_ms(uint32_t milliseconds) {
-        /* Use common ticks so this keeps working even if PIT is disabled later. */
-        uint64_t target_ticks = timer_ticks + (milliseconds * pit_frequency / 1000);
-        /* If timer_ticks never advance (mis-routed IRQ / SMP oddity), do not hang forever. */
+        if (!milliseconds)
+                return;
+
+        /* Prefer the calibrated clocksource: sub-tick waits are common during
+         * controller reset, and rounding them down to zero skips the wait. */
+        int use_clocksource = klog_tsc_per_us != 0;
+        uint64_t start_us = use_clocksource ? time_monotonic_us() : 0;
+        uint64_t delay_us = (uint64_t)milliseconds * 1000ull;
+        uint64_t start_ticks = timer_ticks;
+        uint64_t freq = timer_frequency ? timer_frequency : pit_frequency;
+        /* Without a clocksource the first tick may be imminent. Wait one extra
+         * tick to guarantee at least the requested interval, even at HZ=250. */
+        uint64_t delay_ticks = ((uint64_t)milliseconds * freq + 999ull) / 1000ull + 1ull;
+        /* A broken clock must not hang bring-up forever. */
         uint64_t spins = 0;
         uint64_t spin_limit = (uint64_t)milliseconds * 50000000ull + 500000000ull;
-        while (timer_ticks < target_ticks) {
+        while (use_clocksource
+                   ? time_monotonic_us() - start_us < delay_us
+                   : timer_ticks - start_ticks < delay_ticks) {
                 if (++spins > spin_limit)
                         break;
                 asm volatile("pause" ::: "memory");

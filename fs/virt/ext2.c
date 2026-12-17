@@ -49,6 +49,7 @@ struct ext2_mount {
     uint32_t groups;
     uint32_t first_ino;
     uint32_t last_alloc_block;
+    uint32_t last_alloc_inode;
     int write_started;
 };
 
@@ -526,13 +527,23 @@ static uint32_t e2_alloc_block(struct ext2_mount *m) {
                 break;
             if ((bm[i / 8] & (1u << (i % 8))) == 0) {
                 bm[i / 8] |= (uint8_t)(1u << (i % 8));
-                if (e2_bwrite(m, gd.bg_block_bitmap, bm) != 0)
-                    break;
+                /* An I/O error can mean a partial or completed write. Do not
+                 * continue searching and report a different allocation as
+                 * successful after leaving an ambiguous bitmap behind. */
+                if (e2_bwrite(m, gd.bg_block_bitmap, bm) != 0) {
+                    kfree(bm);
+                    return 0;
+                }
                 if (gd.bg_free_blocks_count)
                     gd.bg_free_blocks_count--;
-                (void)e2_write_gd(m, gi, &gd);
                 if (m->sb.s_free_blocks_count)
                     m->sb.s_free_blocks_count--;
+                if (e2_write_gd(m, gi, &gd) != 0) {
+                    /* Keep the bit reserved; undoing an ambiguous metadata
+                     * write could make an allocated block reusable. */
+                    kfree(bm);
+                    return 0;
+                }
                 m->last_alloc_block = blk;
                 kfree(bm);
                 return blk;
@@ -545,33 +556,55 @@ static uint32_t e2_alloc_block(struct ext2_mount *m) {
 
 static uint32_t e2_alloc_inode(struct ext2_mount *m) {
     uint8_t *bm;
-    uint32_t g;
+    uint32_t g, g0, i0, start;
 
     bm = (uint8_t *)kmalloc(m->block_size);
     if (!bm)
         return 0;
-    for (g = 0; g < m->groups; g++) {
+    /* Avoid rescanning every earlier inode for each file in a large copy.
+     * The cursor is only a hint: the final pass wraps within its first group
+     * so deleted or previously skipped inodes are still reusable. */
+    start = m->last_alloc_inode < m->sb.s_inodes_count ?
+        m->last_alloc_inode + 1 : 1;
+    g0 = (start - 1) / m->inodes_per_group;
+    i0 = (start - 1) % m->inodes_per_group;
+    if (g0 >= m->groups) {
+        g0 = 0;
+        i0 = 0;
+    }
+    for (g = g0; g <= m->groups + g0; g++) {
         struct ext2_group_desc gd;
-        uint32_t i;
-        if (e2_read_gd(m, g, &gd) != 0)
+        uint32_t gi = g % m->groups;
+        uint32_t from = (g == g0) ? i0 : 0;
+        uint32_t end = (g == m->groups + g0) ? i0 : m->inodes_per_group;
+        if (from >= end)
+            continue;
+        if (e2_read_gd(m, gi, &gd) != 0)
             continue;
         if (e2_bread(m, gd.bg_inode_bitmap, bm) != 0)
             continue;
-        for (i = 0; i < m->inodes_per_group; i++) {
-            uint32_t ino = g * m->inodes_per_group + i + 1;
+        for (uint32_t i = from; i < end; i++) {
+            uint32_t ino = gi * m->inodes_per_group + i + 1;
             if (ino < m->first_ino)
                 continue;
             if (ino > m->sb.s_inodes_count)
                 break;
             if ((bm[i / 8] & (1u << (i % 8))) == 0) {
                 bm[i / 8] |= (uint8_t)(1u << (i % 8));
-                if (e2_bwrite(m, gd.bg_inode_bitmap, bm) != 0)
-                    break;
+                if (e2_bwrite(m, gd.bg_inode_bitmap, bm) != 0) {
+                    kfree(bm);
+                    return 0;
+                }
                 if (gd.bg_free_inodes_count)
                     gd.bg_free_inodes_count--;
-                (void)e2_write_gd(m, g, &gd);
                 if (m->sb.s_free_inodes_count)
                     m->sb.s_free_inodes_count--;
+                if (e2_write_gd(m, gi, &gd) != 0) {
+                    /* As for blocks, an uncertain allocation stays reserved. */
+                    kfree(bm);
+                    return 0;
+                }
+                m->last_alloc_inode = ino;
                 kfree(bm);
                 return ino;
             }
@@ -1428,7 +1461,9 @@ int ext2_symlink(const char *path, const char *target, uint32_t uid, uint32_t gi
                              e2_inode_gid(g_ext2, &parent_inode) : gid);
     inode.i_links_count = 1;
     inode.i_size = (uint32_t)target_len;
-    if (target_len <= sizeof(inode.i_block)) {
+    /* A fast symlink must leave room for a terminating NUL. e2fsck treats
+     * a 60-byte target as block-backed, not as an inline target. */
+    if (target_len < sizeof(inode.i_block)) {
         memcpy(inode.i_block, target, target_len);
     } else {
         size_t done = 0;

@@ -149,6 +149,16 @@ static int scsi_disk_write(int device_id, uint32_t lba, const void *buf, uint32_
 	return 0;
 }
 
+static int scsi_disk_flush(int device_id) {
+	scsi_lun_t *lun = scsi_lun_by_disk_id(device_id);
+	if (!lun || !lun->ops || !lun->ops->execute_command)
+		return DISK_ERR_IO;
+
+	uint8_t cdb[10] = { SCSI_SYNCHRONIZE_CACHE_10 };
+	return lun->ops->execute_command(lun->transport_priv, cdb, sizeof(cdb),
+	                                 NULL, 0, SCSI_DATA_NONE) == 0 ? 0 : DISK_ERR_IO;
+}
+
 /* Clear UNIT ATTENTION / Not Ready, then retry TUR (common on first open). */
 static int scsi_tur_with_ua_retry(void *priv, const scsi_transport_ops_t *ops, int lun_id) {
 	uint8_t cdb[SCSI_CDB_MAX_LEN];
@@ -241,6 +251,7 @@ int scsi_register_lun(void *transport_priv, const scsi_transport_ops_t *ops, int
 	dops->init = NULL;
 	dops->read = scsi_disk_read;
 	dops->write = scsi_disk_write;
+	dops->flush = scsi_disk_flush;
 
 	int id = disk_register(dops);
 	if (id < 0) {

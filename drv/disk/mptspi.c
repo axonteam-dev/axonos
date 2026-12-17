@@ -18,6 +18,7 @@
 #include <mmio.h>
 #include <pit.h>
 #include <mptspi.h>
+#include <dma_contiguous.h>
 
 #define LSI_VENDOR_ID       0x1000u
 #define LSI_DEVICE_53C1030  0x0030u
@@ -63,7 +64,9 @@
 #define MPT_HS_REPLY_U16        64
 #define MPT_MAX_HBAS            2
 #define MPT_MAX_TARGET          7
+#ifndef MPT_POLL_ITERS
 #define MPT_POLL_ITERS          4000000
+#endif
 #define MPT_BOUNCE_BYTES        (128u * 512u) /* matches scsi_core 128-sector cap */
 
 #define MPI_IOCSTATUS_SUCCESS   0x0000u
@@ -194,6 +197,7 @@ typedef struct mpt_dma_req {
 
 typedef struct mpt_hba {
 	int used;
+	int queue_failed;
 	uint16_t io_base;
 	volatile uint32_t *mmio;
 	uint32_t msg_ctx;
@@ -489,7 +493,6 @@ static int mpt_wait_reply(mpt_hba_t *h, uint32_t expect_ctx) {
 		uint32_t ist = mpt_readl(h, MPT_REG_ISTATUS);
 		if (ist & MPT_HIS_REPLY_INT) {
 			uint32_t resp = mpt_readl(h, MPT_REG_REP_Q);
-			(void)mpt_readl(h, MPT_REG_REP_Q);
 			if (resp == expect_ctx)
 				return 0;
 			if (resp & 0x80000000u) {
@@ -497,10 +500,12 @@ static int mpt_wait_reply(mpt_hba_t *h, uint32_t expect_ctx) {
 				mpt_writel(h, MPT_REG_REP_Q, resp & 0x7fffffffu);
 				return -1;
 			}
+			/* No other request should be outstanding. */
+			return -2;
 		}
 		asm volatile("pause" ::: "memory");
 	}
-	return -1;
+	return -2;
 }
 
 static int mpt_execute(void *priv, const uint8_t *cdb, size_t cdb_len,
@@ -515,7 +520,7 @@ static int mpt_execute(void *priv, const uint8_t *cdb, size_t cdb_len,
 	if (!t || !t->hba || !cdb || cdb_len == 0 || cdb_len > 16)
 		return -1;
 	h = t->hba;
-	if (!h->req || !h->sense)
+	if (h->queue_failed || !h->req || !h->sense)
 		return -1;
 	if (data_len > 0 && (!data || !h->bounce || !h->bounce_pa))
 		return -1;
@@ -574,8 +579,15 @@ static int mpt_execute(void *priv, const uint8_t *cdb, size_t cdb_len,
 	mpt_dma_sync(h->sense, 18);
 	mpt_writel(h, MPT_REG_REQ_Q, h->req_pa);
 	rc = mpt_wait_reply(h, ctx);
-	if (rc != 0)
+	if (rc != 0) {
+		if (rc == -2) {
+			/* Request, sense and bounce memory remain allocated but
+			 * cannot be reused while a late DMA is possible. */
+			h->queue_failed = 1;
+			klogprintf("mptspi: uncertain completion; controller quarantined\n");
+		}
 		return -1;
+	}
 
 	if (use_bounce && direction == SCSI_DATA_IN) {
 		mpt_dma_sync(h->bounce, data_len);
@@ -625,12 +637,20 @@ static int mpt_bringup(mpt_hba_t *h) {
 		return -1;
 	memset(h->reply_pool, 0, pool_sz);
 	memset(h->bounce, 0, MPT_BOUNCE_BYTES);
-	h->reply_pool_pa = (uint32_t)virt_to_phys((uint64_t)(uintptr_t)h->reply_pool);
-	h->sense_pa = (uint32_t)virt_to_phys((uint64_t)(uintptr_t)h->sense);
-	h->req_pa = (uint32_t)virt_to_phys((uint64_t)(uintptr_t)h->req);
-	h->bounce_pa = (uint32_t)virt_to_phys((uint64_t)(uintptr_t)h->bounce);
-	if (!h->reply_pool_pa || !h->sense_pa || !h->req_pa || !h->bounce_pa)
+	uint64_t reply_pa = dma_contiguous_phys(h->reply_pool, pool_sz);
+	uint64_t sense_pa = dma_contiguous_phys(h->sense, 18);
+	uint64_t req_pa = dma_contiguous_phys(h->req, sizeof(*h->req));
+	uint64_t bounce_pa = dma_contiguous_phys(h->bounce, MPT_BOUNCE_BYTES);
+	if (!reply_pa || !sense_pa || !req_pa || !bounce_pa ||
+	    reply_pa + pool_sz - 1 > UINT32_MAX ||
+	    sense_pa + 17 > UINT32_MAX ||
+	    req_pa + sizeof(*h->req) - 1 > UINT32_MAX ||
+	    bounce_pa + MPT_BOUNCE_BYTES - 1 > UINT32_MAX)
 		return -1;
+	h->reply_pool_pa = (uint32_t)reply_pa;
+	h->sense_pa = (uint32_t)sense_pa;
+	h->req_pa = (uint32_t)req_pa;
+	h->bounce_pa = (uint32_t)bounce_pa;
 
 	if (mpt_send_ioc_init(h) != 0)
 		return -1;

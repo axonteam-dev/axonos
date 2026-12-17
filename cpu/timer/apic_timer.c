@@ -348,7 +348,8 @@ void apic_timer_handler(cpu_registers_t* regs) {
     if (mycpu < 0 || mycpu >= SMP_MAX_CPUS)
         mycpu = 0;
     apic_tsc_deadline_rearm();
-    apic_timer_ticks_pc[mycpu]++;
+    uint64_t local_ticks = __atomic_add_fetch(&apic_timer_ticks_pc[mycpu], 1,
+                                              __ATOMIC_RELAXED);
     /* BSP keeps the global counters: they are the uptime/calibration source. */
     if (mycpu == 0) {
         apic_timer_ticks++;
@@ -356,6 +357,13 @@ void apic_timer_handler(cpu_registers_t* regs) {
         if (!pit_is_enabled())
             timer_ticks++;
     }
+    /* An AP being brought online must receive a timer tick before it can
+     * schedule work. Acknowledge that tick without running the scheduler. */
+    if (mycpu != 0 && !(smp_online_cpus() & (1u << (unsigned)mycpu))) {
+        apic_eoi();
+        return;
+    }
+
     /*
      * Early clockevent mode: calibration starts before thread_init(). Linux
      * likewise keeps the early timer handler to accounting + EOI; scheduler,
@@ -398,7 +406,7 @@ void apic_timer_handler(cpu_registers_t* regs) {
         uint32_t resched_quantum = apic_timer_state.frequency / 100u;
         if (resched_quantum < 1u)
             resched_quantum = 1u;
-        if ((apic_timer_ticks_pc[mycpu] % resched_quantum) == 0)
+        if ((local_ticks % resched_quantum) == 0)
             thread_request_resched();
     }
 
@@ -476,7 +484,7 @@ void apic_timer_handler(cpu_registers_t* regs) {
         uint32_t quantum = apic_timer_state.frequency / 100u;
         if (quantum < 1u)
             quantum = 1u;
-        if ((apic_timer_ticks_pc[mycpu] % quantum) == 0)
+        if ((local_ticks % quantum) == 0)
             thread_ring3_preempt_if_waiters();
         return;
     }
@@ -584,19 +592,30 @@ void apic_timer_start(uint32_t freq_hz) {
 
 /* The BSP has already calibrated the LAPIC. Program only this CPU's local
  * timer, without resetting the global clock or the BSP's timer state. */
-void apic_timer_start_secondary(int cpu) {
+int apic_timer_start_secondary(int cpu) {
     if (cpu <= 0 || cpu >= SMP_MAX_CPUS || !apic_timer_state.running)
-        return;
-    if (g_tsc_deadline_mode && g_tsc_deadline_interval) {
+        return -1;
+    if (g_tsc_deadline_mode) {
+        if (!g_tsc_deadline_interval)
+            return -1;
         uint64_t deadline = apic_rdtsc() + g_tsc_deadline_interval;
         g_tsc_deadline_next_pc[cpu] = deadline;
         apic_set_lvt_timer(APIC_TIMER_VECTOR, APIC_TIMER_TSC_DEADLINE, false);
         apic_wrmsr(MSR_IA32_TSC_DEADLINE, deadline);
-    } else if (g_timer_init_count) {
+    } else {
+        if (!g_timer_init_count)
+            return -1;
         apic_write(LAPIC_TIMER_DIV_REG, g_timer_div_reg);
         apic_set_lvt_timer(APIC_TIMER_VECTOR, APIC_TIMER_PERIODIC, false);
         apic_write(LAPIC_TIMER_INIT_REG, g_timer_init_count);
     }
+    return 0;
+}
+
+uint64_t apic_timer_ticks_for_cpu(int cpu) {
+    if (cpu < 0 || cpu >= SMP_MAX_CPUS)
+        return 0;
+    return __atomic_load_n(&apic_timer_ticks_pc[cpu], __ATOMIC_RELAXED);
 }
 
 /*

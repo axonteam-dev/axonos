@@ -29,7 +29,11 @@ typedef struct {
 // Public API
 void apic_timer_init(void);
 void apic_timer_start(uint32_t freq_hz);
-void apic_timer_start_secondary(int cpu);
+/* Program the calling AP's local timer; 0 means programmed, not that an
+ * interrupt has already been observed. */
+int apic_timer_start_secondary(int cpu);
+/* Number of timer interrupts observed by a logical CPU. */
+uint64_t apic_timer_ticks_for_cpu(int cpu);
 void apic_timer_start_oneshot(uint32_t microseconds);
 void apic_timer_stop(void);
 void apic_timer_handler(cpu_registers_t* regs);

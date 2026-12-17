@@ -191,7 +191,9 @@ def main():
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         def boot(memory, seconds):
             args = ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", str(memory),
-                    "-cdrom", str(d / "lab.iso"), "-boot", "d", "-display", "none",
+                    "-cdrom", str(d / "lab.iso"), "-boot", "d", "-display",
+                    os.environ.get("AXON_QEMU_DISPLAY", "gtk" if
+                        (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "none"),
                     "-serial", "stdio", "-monitor", "none", "-no-reboot", "-no-shutdown"]
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             output, pending = bytearray(), b""

@@ -194,7 +194,9 @@ def main():
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             args = ["qemu-system-x86_64", "-machine", "pc,accel=tcg",
                  "-m", str(memory), "-cdrom", str(d / "probe.iso"),
-                 "-boot", "d", "-display", "none", "-serial", "stdio",
+                 "-boot", "d", "-display", os.environ.get("AXON_QEMU_DISPLAY", "gtk" if
+                     (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "none"),
+                 "-serial", "stdio",
                  "-monitor", "none", "-no-reboot", "-no-shutdown"]
             process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             chunks = bytearray()

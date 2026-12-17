@@ -133,7 +133,8 @@ int user_vma_is_shared_page_mm(mm_t *mm, uintptr_t va) {
     int shared = 0;
     acquire_irqsave(&g_user_vma_lock, &fl);
     for (int i = 0; i < USER_VMA_MM_MAX; ++i) {
-        if (!vmas[i].used || vmas[i].kind != USER_VMA_KIND_SHM)
+        if (!vmas[i].used || (vmas[i].kind != USER_VMA_KIND_SHM &&
+                              vmas[i].kind != USER_VMA_KIND_SHM_ANON))
             continue;
         if (va >= vmas[i].addr && va < vmas[i].addr + vmas[i].len) {
             shared = 1;
@@ -142,6 +143,24 @@ int user_vma_is_shared_page_mm(mm_t *mm, uintptr_t va) {
     }
     release_irqrestore(&g_user_vma_lock, fl);
     return shared;
+}
+
+int user_vma_is_shared_anon_page_mm(mm_t *mm, uintptr_t va) {
+    user_vma_t *vmas = user_vma_mm_storage(mm, 0);
+    if (!vmas)
+        return 0;
+    unsigned long fl;
+    int found = 0;
+    acquire_irqsave(&g_user_vma_lock, &fl);
+    for (int i = 0; i < USER_VMA_MM_MAX; ++i) {
+        if (vmas[i].used && vmas[i].kind == USER_VMA_KIND_SHM_ANON &&
+            va >= vmas[i].addr && va - vmas[i].addr < vmas[i].len) {
+            found = 1;
+            break;
+        }
+    }
+    release_irqrestore(&g_user_vma_lock, fl);
+    return found;
 }
 
 int user_vma_clone_mm(mm_t *dst, mm_t *src) {
@@ -166,6 +185,7 @@ static int user_vma_kind_is_mmap_like(int kind) {
     return kind == USER_VMA_KIND_MMAP ||
            kind == USER_VMA_KIND_MMAP_LAZY ||
            kind == USER_VMA_KIND_SHM ||
+           kind == USER_VMA_KIND_SHM_ANON ||
            kind == USER_VMA_KIND_ELF_LOAD;
 }
 
@@ -409,6 +429,38 @@ int user_vma_add(uint64_t tid, uintptr_t addr, size_t len, int prot, int kind) {
     if (owner && owner->mm)
         (void)user_vma_add_mm(owner->mm, addr, len, prot, kind);
     return rc;
+}
+
+/* Commit both indexes together: fork and kernel copy_to_user consult the
+ * mm-scoped index, while other existing VMA operations consult the tid index. */
+int user_vma_add_shared_anon(uint64_t tid, uintptr_t addr, size_t len, int prot) {
+    thread_t *owner = thread_get((int)tid);
+    if (!owner || !owner->mm || !len)
+        return -1;
+    user_vma_t *vmas = user_vma_mm_storage(owner->mm, 1);
+    if (!vmas)
+        return -1;
+    unsigned long fl;
+    int gi = -1, mi = -1;
+    acquire_irqsave(&g_user_vma_lock, &fl);
+    for (int i = 0; i < USER_VMA_MAX; i++)
+        if (!g_user_vmas[i].used) { gi = i; break; }
+    for (int i = 0; i < USER_VMA_MM_MAX; i++)
+        if (!vmas[i].used) { mi = i; break; }
+    if (gi >= 0 && mi >= 0) {
+        user_vma_t v = {0};
+        v.used = 1;
+        v.tid = tid;
+        v.addr = addr;
+        v.len = len;
+        v.prot = prot;
+        v.kind = USER_VMA_KIND_SHM_ANON;
+        g_user_vmas[gi] = v;
+        v.tid = 0;
+        vmas[mi] = v;
+    }
+    release_irqrestore(&g_user_vma_lock, fl);
+    return gi >= 0 && mi >= 0 ? 0 : -1;
 }
 
 int user_vma_can_unmap_range(uint64_t tid, uintptr_t addr, size_t len) {
@@ -1112,7 +1164,8 @@ int user_vma_is_shared_page(uint64_t tid, uintptr_t va) {
     acquire_irqsave(&g_user_vma_lock, &fl);
     for (int i = 0; i < USER_VMA_MAX; i++) {
         if (!g_user_vmas[i].used || g_user_vmas[i].tid != tid) continue;
-        if (g_user_vmas[i].kind != USER_VMA_KIND_SHM) continue;
+        if (g_user_vmas[i].kind != USER_VMA_KIND_SHM &&
+            g_user_vmas[i].kind != USER_VMA_KIND_SHM_ANON) continue;
         uintptr_t a = g_user_vmas[i].addr;
         uintptr_t e = a + g_user_vmas[i].len;
         if (va >= a && va < e) {
@@ -1168,6 +1221,7 @@ int user_vma_fork_privatize_mapped(mm_t *child_mm, mm_t *parent_mm,
     for (int i = 0; i < USER_VMA_MAX; i++) {
         if (!g_user_vmas[i].used || g_user_vmas[i].tid != from_tid) continue;
         if (g_user_vmas[i].kind == USER_VMA_KIND_SHM ||
+            g_user_vmas[i].kind == USER_VMA_KIND_SHM_ANON ||
             g_user_vmas[i].kind == USER_VMA_KIND_MMAP_LAZY)
             continue;
         if ((g_user_vmas[i].prot & 2) == 0)
@@ -1642,6 +1696,10 @@ int user_vma_fault_nonpresent(uint64_t cr2, uint64_t err) {
             mm_t *share = t->mm_ptemplate ? t->mm_ptemplate : k;
             uint64_t lo = (uint64_t)(cr2 & ~0xFFFULL);
             uint64_t hi = lo + 0x1000ULL;
+            /* All shared-anon pages are eagerly committed. A hole cannot be
+             * reconstructed from VA: never invent an identity/private page. */
+            if (hit_copy.kind == USER_VMA_KIND_SHM_ANON)
+                return 0;
             if (hit_copy.kind == USER_VMA_KIND_SHM && hit_copy.file)
                 return user_vma_map_shared_file_page(t, &hit_copy, lo);
             if (hit_copy.kind == USER_VMA_KIND_SHM && !hit_copy.file) {

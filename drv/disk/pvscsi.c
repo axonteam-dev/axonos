@@ -14,10 +14,15 @@
 #include <paging.h>
 #include <serial.h>
 #include <pit.h>
+#include <dma_contiguous.h>
 
 #define PVSCSI_VENDOR_ID  0x15AD
 #define PVSCSI_DEVICE_ID  0x07C0
 #define PVSCSI_PAGE_SIZE  4096
+#define PVSCSI_BOUNCE_SIZE (128u * 512u)
+#ifndef PVSCSI_POLL_ITERATIONS
+#define PVSCSI_POLL_ITERATIONS 1000000u
+#endif
 
 /* Register offsets (vmw_pvscsi.h) */
 #define PVSCSI_REG_COMMAND        0x0
@@ -98,6 +103,10 @@ static pvscsi_cmp_desc_t    *g_cmp_ring;
 static uint32_t g_req_mask;
 static uint32_t g_cmp_mask;
 static int g_pvscsi_ready;
+/* Kept for the life of the controller, including after a timeout: a late DMA
+ * must never target a caller's stack or a freed filesystem buffer. */
+static void *g_pvscsi_bounce;
+static uint64_t g_pvscsi_bounce_pa;
 
 extern uint64_t virt_to_phys(uint64_t va);
 
@@ -160,14 +169,25 @@ static int pvscsi_execute_command(void *priv,
 {
 	pvscsi_target_priv_t *tp = (pvscsi_target_priv_t *)priv;
 	uint8_t target = tp ? tp->target : 0;
-	if (!g_pvscsi_ready || cdb_len > 16) return -1;
+	if (!g_pvscsi_ready || !cdb || cdb_len == 0 || cdb_len > 16)
+		return -1;
+	if (data_len > PVSCSI_BOUNCE_SIZE ||
+	    (data_len && (!data || !g_pvscsi_bounce || !g_pvscsi_bounce_pa)) ||
+	    (data_len && direction != SCSI_DATA_IN && direction != SCSI_DATA_OUT) ||
+	    (!data_len && direction != SCSI_DATA_NONE))
+		return -1;
+
+	if (data_len && direction == SCSI_DATA_OUT)
+		memcpy(g_pvscsi_bounce, data, data_len);
+	else if (data_len)
+		memset(g_pvscsi_bounce, 0, data_len);
 
 	uint32_t req_idx = g_rings_state->reqProdIdx & g_req_mask;
 	pvscsi_req_desc_t *req = &g_req_ring[req_idx];
 	memset(req, 0, sizeof(*req));
 	req->context = 1;
 	req->dataLen = (uint64_t)data_len;
-	req->dataAddr = data && data_len ? virt_to_phys((uint64_t)(uintptr_t)data) : 0;
+	req->dataAddr = data_len ? g_pvscsi_bounce_pa : 0;
 	req->senseLen = 0;
 	req->flags = (direction == 1) ? PVSCSI_FLAG_CMD_DIR_TOHOST :
 	             (direction == 2) ? PVSCSI_FLAG_CMD_DIR_TODEVICE : PVSCSI_FLAG_CMD_DIR_NONE;
@@ -190,7 +210,7 @@ static int pvscsi_execute_command(void *priv,
 
 	/* Poll completion: гипервизор обновляет cmpProdIdx */
 	uint32_t cmp_cons = g_rings_state->cmpConsIdx;
-	unsigned wait = 1000000; /* увеличил таймаут */
+	unsigned wait = PVSCSI_POLL_ITERATIONS;
 	while (wait--) {
 		__asm__ volatile("" ::: "memory"); /* memory barrier перед чтением */
 		if (g_rings_state->cmpProdIdx != cmp_cons) break;
@@ -202,33 +222,50 @@ static int pvscsi_execute_command(void *priv,
 		/* таймаут: возможно кольца не настроены или нет устройства */
 		klogprintf("pvscsi: cmd timeout (cmpProdIdx=%u cmpConsIdx=%u reqProdIdx=%u)\n",
 		           g_rings_state->cmpProdIdx, g_rings_state->cmpConsIdx, g_rings_state->reqProdIdx);
+		/* The controller may still own the request and its DMA buffer.
+		 * Quarantine both until a future reset/reinitialization exists. */
+		g_pvscsi_ready = 0;
 		return -1;
 	}
 
 	uint32_t cmp_idx = cmp_cons & g_cmp_mask;
-	pvscsi_cmp_desc_t *cmp = &g_cmp_ring[cmp_idx];
+	pvscsi_cmp_desc_t completion;
 	__asm__ volatile("" ::: "memory"); /* barrier перед чтением cmp */
+	memcpy(&completion, &g_cmp_ring[cmp_idx], sizeof(completion));
 	g_rings_state->cmpConsIdx = cmp_cons + 1;
 	__asm__ volatile("" ::: "memory");
 
-	if (cmp->context != 1) {
-		klogprintf("pvscsi: bad context %llu (expected 1)\n", (unsigned long long)cmp->context);
+	if (completion.context != 1) {
+		klogprintf("pvscsi: bad context %llu (expected 1)\n", (unsigned long long)completion.context);
+		g_pvscsi_ready = 0;
 		return -1;
 	}
 	/* Selection timeout = no target; must not look like success. */
-	if (cmp->hostStatus != BTSTAT_SUCCESS) {
-		if (cmp->hostStatus != BTSTAT_SELTIMEO)
+	if (completion.hostStatus != BTSTAT_SUCCESS) {
+		if (completion.hostStatus != BTSTAT_SELTIMEO)
 			klogprintf("pvscsi: hostStatus=0x%x scsiStatus=0x%x target=%u\n",
-			           cmp->hostStatus, cmp->scsiStatus, (unsigned)target);
+			           completion.hostStatus, completion.scsiStatus, (unsigned)target);
 		return -1;
 	}
 	/* CHECK CONDITION requires REQUEST SENSE, not a successful transfer.
 	 * The SCSI core can issue sense and retry where appropriate. */
-	if (!pvscsi_scsi_status_ok(cmp->scsiStatus)) {
+	if (!pvscsi_scsi_status_ok(completion.scsiStatus)) {
 		klogprintf("pvscsi: scsiStatus=0x%x (hostStatus=0x%x) target=%u\n",
-		           cmp->scsiStatus, cmp->hostStatus, (unsigned)target);
+		           completion.scsiStatus, completion.hostStatus, (unsigned)target);
 		return -1;
 	}
+	/* Some PVSCSI implementations return zero even after transferring
+	 * data; Linux treats that value as unspecified. Nonzero short or
+	 * oversized block transfers remain errors. */
+	if ((cdb[0] == SCSI_READ_10 || cdb[0] == SCSI_WRITE_10) &&
+	    completion.dataLen && completion.dataLen != data_len) {
+		klogprintf("pvscsi: short transfer: opcode=0x%x actual=%llu expected=%llu\n",
+		           cdb[0], (unsigned long long)completion.dataLen,
+		           (unsigned long long)data_len);
+		return -1;
+	}
+	if (data_len && direction == SCSI_DATA_IN)
+		memcpy(data, g_pvscsi_bounce, data_len);
 	return 0;
 }
 
@@ -321,6 +358,21 @@ int pvscsi_init(void) {
 		kfree(raw_state); kfree(raw_req); kfree(raw_cmp);
 		return 0;
 	}
+
+	void *raw_bounce;
+	void *bounce = pvscsi_alloc_aligned(PVSCSI_BOUNCE_SIZE, PVSCSI_PAGE_SIZE, &raw_bounce);
+	uint64_t bounce_pa = dma_contiguous_phys(bounce, PVSCSI_BOUNCE_SIZE);
+	if (!bounce_pa) {
+		klogprintf("pvscsi: no contiguous DMA bounce buffer\n");
+		if (bounce)
+			kfree(raw_bounce);
+		kfree(raw_state);
+		kfree(raw_req);
+		kfree(raw_cmp);
+		return 0;
+	}
+	g_pvscsi_bounce = bounce;
+	g_pvscsi_bounce_pa = bounce_pa;
 
 	g_rings_state = (pvscsi_rings_state_t *)state_page;
 	g_req_ring    = (pvscsi_req_desc_t *)req_page;

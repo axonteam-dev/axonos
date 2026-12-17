@@ -39,7 +39,9 @@ def main():
                    "-m", "512", "-smp", "2", "-kernel", str(args.kernel),
                    "-initrd", str(archive), "-append",
                    "console=ttyS0 rdinit=/init panic=-1",
-                   "-display", "none", "-monitor", "none", "-serial", "stdio",
+                   "-display", os.environ.get("AXON_QEMU_DISPLAY", "gtk" if
+                       (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) else "none"),
+                   "-monitor", "none", "-serial", "stdio",
                    "-nic", "none", "-no-reboot"]
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

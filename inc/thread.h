@@ -236,6 +236,9 @@ typedef struct thread {
         uint8_t sigreturn_restore_gprs;
         int fs_open_error;
         void *active_futex_waiter;
+        /* Set by a process exit until its CPU has left the exiting stack.
+         * wait4 must not release process state while the exit path uses it. */
+        uint8_t exit_in_progress;
 } thread_t;
 
 extern int init;

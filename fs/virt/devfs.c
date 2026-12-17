@@ -997,6 +997,22 @@ struct devfs_block {
 };
 static struct devfs_block dev_blocks[64];
 static int dev_block_count = 0;
+
+int devfs_file_block_device(const struct fs_file *file, int *device_id) {
+    if (!file || file->fs_private != &devfs_driver_data || !device_id)
+        return 0;
+    for (int i = 0; i < dev_block_count; i++) {
+        if (file->driver_private != &dev_blocks[i])
+            continue;
+        if (!dev_blocks[i].path[0] || dev_blocks[i].device_id < 0 ||
+            !dev_blocks[i].sectors)
+            return DISK_ERR_IO;
+        *device_id = dev_blocks[i].device_id;
+        return 1;
+    }
+    return 0;
+}
+
 /* character device nodes (e.g., /dev/fb0) */
 struct devfs_char {
     char path[32];
@@ -1933,22 +1949,18 @@ static ssize_t devfs_write(struct fs_file *file, const void *buf, size_t size, s
                 }
                 uint32_t chunk_sectors = nsectors - cur_sector;
                 if (chunk_sectors > DEVFS_WRITE_CHUNK_SECTORS) chunk_sectors = DEVFS_WRITE_CHUNK_SECTORS;
-                if (disk_read_sectors(b->device_id, b->start_lba + start_sector + cur_sector, tmp, chunk_sectors) != 0) {
-                    kfree(tmp);
-                    release_irqrestore(&b->io_lock, flags);
-                    return -1;
-                }
                 size_t merge_off = (cur_sector == 0) ? off_in_first : 0;
                 size_t merge_max = (size_t)chunk_sectors * 512 - merge_off;
                 size_t merge_len = size - written;
                 if (merge_len > merge_max) merge_len = merge_max;
-                memcpy((uint8_t*)tmp + merge_off, (const uint8_t*)buf + written, merge_len);
-                written += merge_len;
-                if (disk_write_sectors(b->device_id, b->start_lba + start_sector + cur_sector, tmp, chunk_sectors) != 0) {
+                if (disk_update_sectors(b->device_id, b->start_lba + start_sector + cur_sector,
+                                        tmp, chunk_sectors, merge_off,
+                                        (const uint8_t*)buf + written, merge_len) != 0) {
                     kfree(tmp);
                     release_irqrestore(&b->io_lock, flags);
                     return -1;
                 }
+                written += merge_len;
                 cur_sector += chunk_sectors;
                 if (cur_sector < nsectors) {
                     release_irqrestore(&b->io_lock, flags);

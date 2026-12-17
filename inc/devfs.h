@@ -199,6 +199,8 @@ int devfs_remove_block_node(const char *path);
 /* Whole-disk and partition geometry for mount(2). Returns 0 on success. */
 int devfs_get_block_geom(const char *path, int *device_id, uint32_t *start_lba,
                          uint32_t *sectors);
+/* 1 for a live block handle, 0 for another handle, -EIO for a removed node. */
+int devfs_file_block_device(const struct fs_file *file, int *device_id);
 /* Logical block size: 2048 for CD/DVD (sr/cdrom), 512 otherwise. */
 int devfs_get_logical_block_size(const char *path);
 /* Canonical whole-disk path for device_id ("/dev/sda", "/dev/nvme0n1", …). */

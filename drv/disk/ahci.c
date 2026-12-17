@@ -13,6 +13,7 @@
 #include <scsi.h>
 #include <klog.h>
 #include <vga.h>
+#include <dma_contiguous.h>
 
 /* AHCI SATA driver (minimal but functional).
    - Discovers AHCI controllers via PCI class/subclass/prog_if.
@@ -86,6 +87,8 @@
 #define ATA_CMD_IDENTIFY        0xEC
 #define ATA_CMD_READ_DMA_EXT    0x25
 #define ATA_CMD_WRITE_DMA_EXT   0x35
+#define ATA_CMD_FLUSH_CACHE     0xE7
+#define ATA_CMD_FLUSH_CACHE_EXT 0xEA
 
 /* Max command slots */
 #define AHCI_MAX_SLOTS 32
@@ -194,6 +197,7 @@ typedef struct {
 	int port_no;
 	uint32_t sig;
 	uint32_t sectors;
+	uint8_t flush_command;
 	char model[41];
 	/* allocated regions */
 	void *clb_mem;
@@ -218,8 +222,8 @@ static void *kmalloc_aligned(size_t size, size_t align) {
 	return (void*)aligned;
 }
 
-static inline void ahci_port_stop(hba_port_t *p) {
-	if (!p) return;
+static inline int ahci_port_stop(hba_port_t *p) {
+	if (!p) return -1;
 	/* Clear ST */
 	p->cmd &= ~PxCMD_ST;
 	/* Wait for CR to clear */
@@ -227,6 +231,7 @@ static inline void ahci_port_stop(hba_port_t *p) {
 		if ((p->cmd & PxCMD_CR) == 0) break;
 		asm volatile("pause");
 	}
+	if (p->cmd & PxCMD_CR) return -1;
 	/* Clear FRE */
 	p->cmd &= ~PxCMD_FRE;
 	/* Wait for FR to clear */
@@ -234,13 +239,14 @@ static inline void ahci_port_stop(hba_port_t *p) {
 		if ((p->cmd & PxCMD_FR) == 0) break;
 		asm volatile("pause");
 	}
+	return (p->cmd & PxCMD_FR) ? -1 : 0;
 }
 
 /* Try to recover a stuck/non-starting port engine. */
 static int ahci_port_recover(hba_port_t *p) {
 	if (!p) return -1;
 	/* Stop engine */
-	ahci_port_stop(p);
+	if (ahci_port_stop(p) != 0) return -1;
 	/* Clear errors/interrupts */
 	{
 		uint32_t is = p->is;
@@ -266,7 +272,7 @@ static int ahci_port_recover_full(ahci_port_state_t *st) {
 	if (!st || !st->hba) return -1;
 	hba_port_t *p = &st->hba->ports[st->port_no];
 
-	ahci_port_stop(p);
+	if (ahci_port_stop(p) != 0) return -1;
 
 	uint64_t clb_pa = virt_to_phys((uint64_t)(uintptr_t)st->clb_mem);
 	uint64_t fb_pa  = virt_to_phys((uint64_t)(uintptr_t)st->fb_mem);
@@ -412,7 +418,7 @@ static int ahci_issue_cmd(ahci_port_state_t *st, int slot, uint32_t expect_min_p
 	p->ci = bit;
 	/* Poll until CI clears (DHRS alone is not completion — can false-succeed writes). */
 	for (int i = 0; i < 5000000; i++) {
-		if (p->is & PxIS_TFES) return -1;
+		if (p->is & (PxIS_TFES | PxIS_HBFS | PxIS_HBDS)) return -1;
 		if ((p->ci & bit) == 0) break;
 		asm volatile("pause");
 	}
@@ -421,8 +427,10 @@ static int ahci_issue_cmd(ahci_port_state_t *st, int slot, uint32_t expect_min_p
 		return -2;
 	}
 	/* Check task file error */
-	if (p->tfd & 0x01u) return -1;
-	(void)expect_min_prdbc;
+	if ((p->is & (PxIS_TFES | PxIS_HBFS | PxIS_HBDS)) || (p->tfd & 0x01u))
+		return -1;
+	hba_cmd_header_t *hdr = &((hba_cmd_header_t *)st->clb_mem)[slot];
+	if (hdr->prdbc < expect_min_prdbc) return -1;
 	return 0;
 }
 
@@ -484,6 +492,13 @@ static int ahci_identify(ahci_port_state_t *st) {
 	uint32_t sectors = (lba48 != 0) ? (uint32_t)(lba48 > 0xFFFFFFFFu ? 0xFFFFFFFFu : lba48)
 	                                : ((uint32_t)idbuf[60] | ((uint32_t)idbuf[61] << 16));
 	st->sectors = sectors;
+	/* Word 83 is valid when bits 15:14 are 01. */
+	if ((idbuf[83] & 0xC000u) == 0x4000u) {
+		if (idbuf[83] & (1u << 13))
+			st->flush_command = ATA_CMD_FLUSH_CACHE_EXT;
+		else if (idbuf[83] & (1u << 12))
+			st->flush_command = ATA_CMD_FLUSH_CACHE;
+	}
 
 	/* Model string words 27..46, bytes swapped within each word */
 	char model[41];
@@ -574,8 +589,14 @@ static int ahci_rw(int device_id, uint32_t lba, void *buf, uint32_t sectors, int
 		fis->countl = (uint8_t)(nsec & 0xFF);
 		fis->counth = (uint8_t)((nsec >> 8) & 0xFF);
 
-		uint32_t expect = is_write ? 0u : (uint32_t)nbytes;
-		if (ahci_issue_cmd(st, slot, expect) != 0) return -1;
+		uint32_t expect = (uint32_t)nbytes;
+		if (ahci_issue_cmd(st, slot, expect) != 0) {
+			/* Recovery does not prove that the controller has stopped
+			 * touching the command tables and bounce buffer.  Do not
+			 * reuse them until a verified reset is implemented. */
+			st->used = 0;
+			return -1;
+		}
 
 		if (!is_write)
 			memcpy(bp, bounce, nbytes);
@@ -594,10 +615,49 @@ static int ahci_write(int device_id, uint32_t lba, const void *buf, uint32_t sec
 	return ahci_rw(device_id, lba, (void*)buf, sectors, 1);
 }
 
+static int ahci_flush(int device_id) {
+	if (device_id < 0 || device_id >= DISK_MAX_DEVICES)
+		return DISK_ERR_IO;
+
+	ahci_port_state_t *state = &g_ports[device_id];
+	if (!state->used)
+		return DISK_ERR_IO;
+	if (!state->flush_command)
+		return DISK_ERR_UNSUPPORTED;
+
+	hba_port_t *port = &state->hba->ports[state->port_no];
+	if (ahci_port_wait_ready(port) != 0)
+		return DISK_ERR_IO;
+	int slot = ahci_find_free_slot(port);
+	if (slot < 0)
+		return DISK_ERR_IO;
+
+	hba_cmd_header_t *header = &((hba_cmd_header_t *)state->clb_mem)[slot];
+	uint32_t table_address_low = header->ctba;
+	uint32_t table_address_high = header->ctbau;
+	memset((void *)header, 0, sizeof(*header));
+	header->ctba = table_address_low;
+	header->ctbau = table_address_high;
+	header->dw0 = CMDH_CFL(sizeof(fis_reg_h2d_t) / 4);
+
+	hba_cmd_table_t *table = (hba_cmd_table_t *)state->ctba_mem[slot];
+	memset((void *)table, 0, 256);
+	fis_reg_h2d_t *fis = (fis_reg_h2d_t *)table->cfis;
+	fis->fis_type = FIS_TYPE_REG_H2D;
+	fis->c = 1;
+	fis->command = state->flush_command;
+
+	if (ahci_issue_cmd(state, slot, 0) != 0) {
+		state->used = 0;
+		return DISK_ERR_IO;
+	}
+	return 0;
+}
+
 static int ahci_init_port(ahci_port_state_t *st) {
 	hba_port_t *p = &st->hba->ports[st->port_no];
 
-	ahci_port_stop(p);
+	if (ahci_port_stop(p) != 0) return -1;
 
 	/* Clear errors and interrupts early. */
 	p->serr = 0xFFFFFFFFu;
@@ -611,9 +671,10 @@ static int ahci_init_port(ahci_port_state_t *st) {
 	st->fb_mem = fb;
 	st->dma_bounce = bounce;
 
-	uint64_t clb_pa = virt_to_phys((uint64_t)(uintptr_t)clb);
-	uint64_t fb_pa  = virt_to_phys((uint64_t)(uintptr_t)fb);
-	if (!clb_pa || !fb_pa) {
+	uint64_t clb_pa = dma_contiguous_phys(clb, 1024);
+	uint64_t fb_pa  = dma_contiguous_phys(fb, 256);
+	uint64_t bounce_pa = dma_contiguous_phys(bounce, 128u * 512u);
+	if (!clb_pa || !fb_pa || !bounce_pa) {
 		klogprintf("ahci: port %d: virt_to_phys failed for CLB/FB (clb=%p fb=%p clb_pa=0x%llx fb_pa=0x%llx)\n",
 		           st->port_no, clb, fb,
 		           (unsigned long long)clb_pa, (unsigned long long)fb_pa);
@@ -631,7 +692,7 @@ static int ahci_init_port(ahci_port_state_t *st) {
 		void *ct = kmalloc_aligned(256, 128);
 		if (!ct) return -1;
 		st->ctba_mem[i] = ct;
-		uint64_t ct_pa = virt_to_phys((uint64_t)(uintptr_t)ct);
+		uint64_t ct_pa = dma_contiguous_phys(ct, 256);
 		if (!ct_pa) {
 			klogprintf("ahci: port %d: virt_to_phys failed for CT[%d] (ct=%p)\n",
 			           st->port_no, i, ct);
@@ -675,6 +736,7 @@ static int ahci_register_disk(int controller_idx, int port_no, hba_mem_t *hba, u
 	ops->init = NULL;
 	ops->read = ahci_read;
 	ops->write = ahci_write;
+	ops->flush = ahci_flush;
 
 	int id = disk_register(ops);
 	if (id < 0) {
@@ -699,9 +761,10 @@ static int ahci_register_disk(int controller_idx, int port_no, hba_mem_t *hba, u
 				/* dump basic port state for diagnosis */
 				hba_port_t *p = &st->hba->ports[st->port_no];
 
-				ahci_port_stop(p);
-				(void)ahci_port_comreset(p);
-				(void)ahci_port_start(p);
+				if (ahci_port_stop(p) != 0 ||
+				    ahci_port_comreset(p) != 0 ||
+				    ahci_port_start(p) != 0)
+					break;
 				pit_sleep_ms(10);
 			}
 			/* Quick sanity read of LBA0 to distinguish "empty disk" from transport failure. */

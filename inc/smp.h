@@ -24,6 +24,8 @@ void smp_init(uint32_t multiboot_magic, uint64_t multiboot_info_ptr);
 /* After apic_init(): re-read CPU count + APIC IDs from ACPI MADT if present. Call before thread_init(). */
 void smp_finalize_topology(uint32_t multiboot_magic, uint64_t multiboot_info_ptr);
 int smp_cpu_count(void);
+/* True only when the boot policy cannot start a second CPU. */
+int smp_single_cpu_execution(void);
 /* Non-zero if CPU count / APIC map came from ACPI MADT (pre-LAPIC or finalize). */
 int smp_have_acpi_cpu_topology(void);
 uint64_t smp_default_affinity_mask(void);
@@ -35,7 +37,8 @@ void smp_boot_aps(void);
 
 /* LAPIC id for logical cpu index (0..smp_cpu_count()-1); valid after smp_boot_aps for fallback topology too. */
 uint8_t smp_apic_id_for_logical_cpu(int logical_cpu);
-/* Wake another logical CPU (APIC fixed IPI); no-op if target is current or APIC not up. */
+/* Placeholder: remote reschedule IPIs are currently disabled for all targets.
+ * A caller must not rely on this to wake an idle CPU. */
 void smp_ipi_reschedule(int target_logical_cpu);
 
 #endif

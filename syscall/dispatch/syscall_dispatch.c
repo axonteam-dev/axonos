@@ -597,18 +597,16 @@ static void wait4_arm_children(thread_t *waiter, int pid_arg) {
             continue;
         if (!wait4_pgid_ok(waiter, c, pid_arg))
             continue;
-        if (c->state == THREAD_TERMINATED) {
-            /* Pin so fork/TCP autoreap cannot free the slot before we reap. */
-            if (wait4_zombie_waitable(c))
-                c->waiter_tid = wtid;
-            continue;
-        }
+        /* Also arm an exiting-but-not-yet-quiescent child: its final context
+         * switch wakes the waiter after it has left the exit stack. */
         c->waiter_tid = wtid;
     }
 }
 
 static int wait4_zombie_waitable(const thread_t *c) {
     if (!c || c->state != THREAD_TERMINATED)
+        return 0;
+    if (__atomic_load_n(&c->exit_in_progress, __ATOMIC_ACQUIRE))
         return 0;
     if (c->exit_status != (int)0x80000000)
         return 1;
@@ -671,7 +669,7 @@ static void wait4_block_recheck(thread_t *waiter, int pid_arg) {
         process_t *dead = process_find_child(waiter->process, pid_arg,
             waiter->process->pgid, 1, &has_child);
         ready = !has_child || (dead && (!dead->leader ||
-            dead->leader->state == THREAD_TERMINATED));
+            wait4_zombie_waitable(dead->leader)));
     }
     if (ready)
         thread_unblock(tid);
@@ -2737,6 +2735,8 @@ static void *copy_from_user_safe(const void *uptr, size_t count, size_t max, siz
 #ifndef MAX_ARG_STRLEN
 #define MAX_ARG_STRLEN (132u * 1024u)
 #endif
+/* Bound pointer-array allocation without silently truncating exec arguments. */
+#define EXEC_MAX_VECTOR_COUNT 4096
 #define ENOTTY  25
 #define ESRCH   3
 #define ENOSYS  38
@@ -9310,20 +9310,6 @@ static int path_needs_normalize(const char *p) {
     return 0;
 }
 
-/* ld.so compatibility applies to ELF sonames, not names such as ".socket".
- * Otherwise newfstatat(AT_SYMLINK_NOFOLLOW) hides systemd's unit symlinks. */
-static int path_is_shared_library(const char *path) {
-    if (!path) return 0;
-    const char *name = strrchr(path, '/');
-    name = name ? name + 1 : path;
-    const char *so = name;
-    while ((so = strstr(so, ".so")) != NULL) {
-        if (so[3] == '\0' || so[3] == '.') return 1;
-        so += 3;
-    }
-    return 0;
-}
-
 /* Normalize path by resolving . and .. and stripping trailing slashes. */
 static void normalize_path(char *buf, size_t cap) {
     if (!buf || cap == 0) return;
@@ -9818,7 +9804,8 @@ static uint64_t wait4_wait_one_tgid(thread_t *waiter)
         if (c && wait4_id_matches(c, tgid) && wait4_claim_child(waiter, c)) {
             if (c->state == THREAD_TERMINATED && wait4_zombie_waitable(c))
                 return wait4_reap_found_thread(waiter, c);
-            if (c->state != THREAD_TERMINATED)
+            if (c->state != THREAD_TERMINATED ||
+                __atomic_load_n(&c->exit_in_progress, __ATOMIC_ACQUIRE))
                 live = 1;
         }
 
@@ -9840,6 +9827,11 @@ static uint64_t wait4_wait_one_tgid(thread_t *waiter)
                 if (ch->state == THREAD_TERMINATED) {
                     if (wait4_zombie_waitable(ch))
                         return wait4_reap_found_thread(waiter, ch);
+                    if (__atomic_load_n(&ch->exit_in_progress, __ATOMIC_ACQUIRE)) {
+                        live = 1;
+                        c = ch;
+                        break;
+                    }
                     continue;
                 }
                 live = 1;
@@ -12135,7 +12127,7 @@ static uint64_t do_linux_fork(thread_t *cur,
                 }
                 if (child->mm)
                     mm_release(child->mm);
-                 child->mm = mm_dup_user(parent_mm,
+                  child->mm = mm_dup_user(parent_mm,
                      (uint64_t)(cur->tid ? cur->tid : 1));
                  if (!child->mm) {
                      fork_log_enomem(cur, "duplicate-mm");
@@ -19280,12 +19272,19 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
             if (fd < 0 || fd >= THREAD_MAX_FD) return ret_err(EBADF);
             struct fs_file *file = syscall_fd_get(cur, fd);
             if (!file) return ret_err(EBADF);
-            /* Disk drivers do not yet expose a cache flush and ext2 also
-             * writes its superblock counters on unmount. Do not promise that
-             * data and metadata have reached stable storage. */
-            if (fs_get_file_driver(file) == ext2_get_driver())
-                return ret_err(EOPNOTSUPP);
-            return 0;
+            int device_id;
+            int is_block_device = devfs_file_block_device(file, &device_id);
+            if (is_block_device < 0)
+                return ret_err(-is_block_device);
+            if (is_block_device > 0) {
+                /* Block writes are synchronous; drain any separately queued
+                 * I/O before flushing the underlying device cache. */
+                iothread_drain();
+                int result = disk_flush(device_id);
+                return result < 0 ? ret_err(-result) : 0;
+            }
+            int result = fs_sync_file(file);
+            return result < 0 ? ret_err(-result) : 0;
         }
         case 137: /* statfs */
         case 138: { /* fstatfs */
@@ -19966,13 +19965,17 @@ kfree(path);
             int argc = 0;
             if (argv_u) {
                 /* count args */
-                while (argc < 256) {
+                while (argc <= EXEC_MAX_VECTOR_COUNT) {
                     uint64_t p = 0;
                     if (user_read_u64((const void*)(uintptr_t)(&argv_u[argc]), &p) != 0) {
                         kfree(path);
                         return ret_err(EFAULT);
                     }
                     if (p == 0) break;
+                    if (argc == EXEC_MAX_VECTOR_COUNT) {
+                        kfree(path);
+                        return ret_err(E2BIG);
+                    }
                     argc++;
                 }
             }
@@ -20009,7 +20012,7 @@ kfree(path);
             int envc = 0;
             const char **kenvp = NULL;
             if (envp_u) {
-                while (envc < 256) {
+                while (envc <= EXEC_MAX_VECTOR_COUNT) {
                     uint64_t p = 0;
                     if (user_read_u64((const void*)(uintptr_t)(&envp_u[envc]), &p) != 0) {
                         for (int j=0;j<argc;j++) kfree((void*)kargv[j]);
@@ -20018,6 +20021,12 @@ kfree(path);
                         return ret_err(EFAULT);
                     }
                     if (p == 0) break;
+                    if (envc == EXEC_MAX_VECTOR_COUNT) {
+                        for (int j=0;j<argc;j++) kfree((void*)kargv[j]);
+                        kfree((void*)kargv);
+                        kfree(path);
+                        return ret_err(E2BIG);
+                    }
                     envc++;
                 }
                 kenvp = (const char**)kmalloc((size_t)(envc + 1) * sizeof(char*));
@@ -20310,7 +20319,7 @@ kfree(path);
                          * SYS_exit/exit_group. Reaping then frees process_t
                          * under a live exit path (linuxrc hang after first
                          * mount wait4). Wait until the leader is gone/TERMINATED. */
-                        if (dead_thread && dead_thread->state != THREAD_TERMINATED) {
+                        if (dead_thread && !wait4_zombie_waitable(dead_thread)) {
                             dead = NULL;
                         }
                     }
@@ -20402,7 +20411,8 @@ kfree(path);
                                 continue;
                             if (!wait4_pgid_ok(waiter, c, pid_arg))
                                 continue;
-                            if (c->state == THREAD_TERMINATED)
+                            if (c->state == THREAD_TERMINATED &&
+                                !__atomic_load_n(&c->exit_in_progress, __ATOMIC_ACQUIRE))
                                 continue;
                             live_by_tid = 1;
                             c->waiter_tid = wait4_waiter_ptid(waiter);
@@ -20428,7 +20438,8 @@ kfree(path);
                                 if (c->state == THREAD_TERMINATED &&
                                     wait4_zombie_waitable(c))
                                     return wait4_reap_found_thread(waiter, c);
-                                if (c->state != THREAD_TERMINATED) {
+                                if (c->state != THREAD_TERMINATED ||
+                                    __atomic_load_n(&c->exit_in_progress, __ATOMIC_ACQUIRE)) {
                                     live_by_tid = 1;
                                     c->waiter_tid = wait4_waiter_ptid(waiter);
                                 }
@@ -20463,8 +20474,12 @@ kfree(path);
                             (int)(waiter->tid ? waiter->tid : 1);
                     {
                         int wslot = (int)(waiter->tid ? waiter->tid : 1);
-                        thread_block(wslot);
-                        thread_yield();
+                        /* A child can finish after the scan but before
+                         * blocking. Publish BLOCKED then recheck, just as the
+                         * pid-specific path does, to avoid a lost wakeup. */
+                        wait4_block_recheck(waiter, pid_arg);
+                        if (waiter->state == THREAD_BLOCKED)
+                            thread_yield();
                         waiter = thread_current();
                         if (!waiter || waiter->ring != 3)
                             waiter = wait4_reacquire(wslot);
@@ -20530,7 +20545,8 @@ kfree(path);
                         if (!wait4_is_our_child(tcur, c)) continue;
                         if (!wait4_pgid_ok(tcur, c, 0)) continue;
                         if (c->state == THREAD_TERMINATED &&
-                            !wait4_zombie_waitable(c))
+                            !wait4_zombie_waitable(c) &&
+                            !__atomic_load_n(&c->exit_in_progress, __ATOMIC_ACQUIRE))
                             continue;
                         has_waitable_child = 1;
                         if (c->state != THREAD_TERMINATED) continue;
@@ -20547,7 +20563,8 @@ kfree(path);
                         if (!c) continue;
                         if (!wait4_is_our_child(tcur, c)) continue;
                         if (c->state == THREAD_TERMINATED &&
-                            !wait4_zombie_waitable(c))
+                            !wait4_zombie_waitable(c) &&
+                            !__atomic_load_n(&c->exit_in_progress, __ATOMIC_ACQUIRE))
                             continue; /* already reaped */
                         has_waitable_child = 1;
                         if (c->state != THREAD_TERMINATED) continue;
@@ -24237,11 +24254,9 @@ kfree(path);
                     if (pid1_dl_trace_thread(cur) && pid1_dl_trace_path(path))
                         pid1_dl_log_stat("newfstatat-req", path);
                 }
-                /* Respect AT_SYMLINK_NOFOLLOW: behave like lstat() when requested.
-                   ld.so may stat a symlink path after open(); following keeps
-                   st_dev/st_ino consistent with fstat(fd) on the resolved object. */
-                if (cur && cur->ring == 3 && path_is_shared_library(path))
-                    flags &= ~AT_SYMLINK_NOFOLLOW;
+                /* NOFOLLOW applies to every final component, including
+                 * shared-library sonames. Callers that need the target use
+                 * stat or fstat rather than silently changing this request. */
                 int sr = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lstat(path, &st) : vfs_stat(path, &st);
                 if (sr != 0) {
                     /* Only spam ENOENT for ld.so paths — OpenRC probes
@@ -25918,6 +25933,7 @@ kfree(path);
                     for (;;)
                         asm volatile("sti; hlt" ::: "memory");
                 }
+                __atomic_store_n(&cur->exit_in_progress, 1, __ATOMIC_RELEASE);
                 int ignore_sigchld = sigchld_nocldwait(cur);
                 process_t *exiting_proc = cur->process;
                 int code = (int)a1;
@@ -26023,6 +26039,7 @@ kfree(path);
                               cur && cur->name ? cur->name : "(null)",
                               (unsigned long long)a1);
             if (cur) {
+                __atomic_store_n(&cur->exit_in_progress, 1, __ATOMIC_RELEASE);
                 int ignore_sigchld = sigchld_nocldwait(cur);
                 process_t *exiting_proc = cur->process;
                 {

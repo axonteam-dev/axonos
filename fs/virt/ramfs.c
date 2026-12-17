@@ -2203,6 +2203,14 @@ int tmpfs_mount(const char *path) {
     return 0;
 }
 
+/* RAM-backed files have no device cache to flush. Their contents remain
+ * volatile across reboot regardless of the result of fsync. */
+static int ramfs_sync(struct fs_file *file) {
+    if (!file || !file->driver_private)
+        return -9; /* EBADF */
+    return 0;
+}
+
 int ramfs_register(void) {
     /* init root */
     ramfs_root = ramfs_alloc_node("", 1);
@@ -2224,6 +2232,7 @@ int ramfs_register(void) {
     ramfs_ops.unlink = ramfs_remove;
     ramfs_ops.release = ramfs_release;
     ramfs_ops.current_generation = ramfs_current_generation;
+    ramfs_ops.sync = ramfs_sync;
 
     return fs_register_driver(&ramfs_driver) == 0
         ? fs_mount("/", &ramfs_driver)

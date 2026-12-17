@@ -183,6 +183,19 @@ int main(int argc, char **argv) {
     assert(ext2_symlink("/axon-dir/link", "other", 0, 0) == -17);
     assert(ext2_chmod("/axon-dir/link", 0600) != 0);
     {
+        char target[62], out[62], path[40];
+        for (size_t n = 59; n <= 61; n++) {
+            memset(target, 'x', n); target[n] = 0;
+            snprintf(path, sizeof(path), "/axon-dir/link-%zu", n);
+            assert(ext2_symlink(path, target, 0, 0) == 0);
+            struct fs_file *link = NULL;
+            assert(ext2_open(path, &link) == 0 && link);
+            assert(ext2_read(link, out, n, 0) == (ssize_t)n);
+            assert(!memcmp(target, out, n));
+            ext2_release(link);
+        }
+    }
+    {
         char target[4097], out_target[4096];
         size_t target_len = g_ext2->block_size - 1;
         memset(target, 'a', target_len); target[target_len] = 0;

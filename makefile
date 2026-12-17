@@ -173,6 +173,17 @@ $(BUILD_DIR)/syscall/dispatch/syscall_dispatch.c.o: syscall/dispatch/syscall_dis
 	@echo "CC [O2]		$<"
 	@$(CC) $(CFLAGS) -O2 -c -o $@ $<
 
+# These mostly setup and reporting paths must fit below the fixed 4 MiB
+# userspace ET_EXEC boundary. Keep hot I/O and memory-management paths at their
+# existing optimization levels; retain the linker assertion as the final check.
+SIZE_OPTIMIZED_SRCS := core/entry/init.c cpu/etc/sysinfo.c \
+	fs/virt/procfs.c fs/virt/sysfs.c drv/video/vga.c
+SIZE_OPTIMIZED_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.c.o,$(SIZE_OPTIMIZED_SRCS))
+$(SIZE_OPTIMIZED_OBJS): $(BUILD_DIR)/%.c.o: %.c $(AUTOCONF_H) makefile
+	@mkdir -p $(dir $@)
+	@echo "CC [Os]		$<"
+	@$(CC) $(CFLAGS) -Os -c -o $@ $<
+
 # Every cold executable/DSO page from the gzip initfs reaches tinfl.
 # Optimize the decoder, not context-switch/IRQ code or the audited bootstrap.
 $(BUILD_DIR)/fs/virt/zlib_inflate.c.o: fs/virt/zlib_inflate.c $(AUTOCONF_H) makefile
@@ -324,6 +335,7 @@ $(GRUB_DIR):
 
 # Debian/glibc + systemd is the default image. The source initfs stays untouched.
 iso: kernel
+	@echo "ISO: checking initfs cache; repacking on a cache miss may take several minutes"
 	@tools/build-glibc-iso.sh $(ISO_IMAGE) $(KERNEL_ELF)
 
 glibc-iso: iso

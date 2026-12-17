@@ -328,6 +328,25 @@ void thread_schedule_prev_saved(thread_t *t) {
                 else
                         thread_note_ready_nolock(t);
         }
+        if (t && t->state == THREAD_TERMINATED &&
+            __atomic_load_n(&t->exit_in_progress, __ATOMIC_RELAXED)) {
+                /* We are now on the incoming stack, still under sched_lock.
+                 * Capture IDs before publishing: a waiter can reap process
+                 * state as soon as it observes exit_in_progress become zero. */
+                int waiter = t->waiter_tid;
+                int parent = t->parent_tid;
+                __atomic_store_n(&t->exit_in_progress, 0, __ATOMIC_RELEASE);
+                for (int i = 0; i < thread_count; ++i) {
+                        thread_t *w = threads[i];
+                        if (!w || ((int)(w->tid ? w->tid : 1) != waiter &&
+                                   (int)(w->tid ? w->tid : 1) != parent))
+                                continue;
+                        if (w->state == THREAD_BLOCKED || w->state == THREAD_SLEEPING) {
+                                w->sleep_until = 0;
+                                thread_note_ready_nolock(w);
+                        }
+                }
+        }
         release(&sched_lock);
 }
 

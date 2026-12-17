@@ -12,10 +12,10 @@ source = r'''
 #include <assert.h>
 #include <stdint.h>
 struct frame_page { uint64_t pa; void *kva; };
-static int cpus = 1, low_ok, high_calls, high_zero;
+static int single_cpu = 1, low_ok, high_calls, high_zero;
 static void *frame_alloc(void) { return low_ok ? (void *)0x1000 : 0; }
 static void *frame_alloc_zero(void) { return low_ok ? (void *)0x2000 : 0; }
-static int smp_cpu_count(void) { return cpus; }
+static int smp_single_cpu_execution(void) { return single_cpu; }
 static int frame_alloc_high(struct frame_page *p, int zero) {
     high_calls++; high_zero = zero;
     p->pa = 0x100001000ULL; p->kva = (void *)0x3000; return 0;
@@ -25,9 +25,9 @@ int main(void) {
     low_ok = 1;
     assert(mm_user_frame_alloc(1) == (void *)0x2000 && high_calls == 0);
     low_ok = 0;
-    cpus = 4;
+    single_cpu = 0;
     assert(mm_user_frame_alloc(1) == 0 && high_calls == 0);
-    cpus = 1;
+    single_cpu = 1;
     assert(mm_user_frame_alloc(1) == (void *)0x3000);
     assert(high_calls == 1 && high_zero == 1);
     assert(mm_user_frame_alloc(0) == (void *)0x3000);

@@ -54,10 +54,8 @@ static void *kmalloc_aligned(size_t size, size_t align, void **out_raw) {
 static void *mm_user_frame_alloc(int zero) {
     void *page = zero ? frame_alloc_zero() : frame_alloc();
 #if defined(AXON_EXPERIMENTAL_HIGH_USER_FRAMES) && AXON_EXPERIMENTAL_HIGH_USER_FRAMES
-    /* Isolated single-CPU testing only: SMP page-table locking and shootdown,
-     * and fork of these pages, are not yet implemented. Never enable this in
-     * the normal build. */
-    if (!page && smp_cpu_count() == 1) {
+    /* High user frames are not safe while another CPU may access page tables. */
+    if (!page && smp_single_cpu_execution()) {
         struct frame_page high;
         if (frame_alloc_high(&high, zero) == 0) {
 #if defined(AXON_VTE_TRACE) && AXON_VTE_TRACE
@@ -265,8 +263,19 @@ static int mm_pte_same_pt_page(uint64_t ent, uint64_t other) {
 static int mm_high_fork_allowed(mm_t *parent) {
 #if defined(AXON_EXPERIMENTAL_HIGH_USER_FRAMES) && AXON_EXPERIMENTAL_HIGH_USER_FRAMES && \
     defined(AXON_EXPERIMENTAL_HIGH_FORK) && AXON_EXPERIMENTAL_HIGH_FORK
-    return parent && smp_cpu_count() == 1 &&
-           __atomic_load_n(&parent->refcount, __ATOMIC_ACQUIRE) == 1;
+    int single_cpu = smp_single_cpu_execution();
+    int references = parent ? __atomic_load_n(&parent->refcount, __ATOMIC_ACQUIRE) : 0;
+#if defined(AXON_VTE_TRACE) && AXON_VTE_TRACE
+    if (parent && (!single_cpu || references != 1)) {
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            qemu_debug_printf("high-fork-lab: refused single-cpu=%d mm-refs=%d\n",
+                              single_cpu, references);
+        }
+    }
+#endif
+    return parent && single_cpu && references == 1;
 #else
     (void)parent;
     return 0;
@@ -2034,7 +2043,8 @@ static unsigned mm_mv_probe(const user_vma_t *v, int total, int g_cnt,
             continue;
         if (i < g_cnt) {
             f |= MV_SNAP_VMA;
-            if (ve->kind == USER_VMA_KIND_SHM)
+            if (ve->kind == USER_VMA_KIND_SHM ||
+                ve->kind == USER_VMA_KIND_SHM_ANON)
                 f |= MV_SNAP_SHARED;
             if (ve->file && (ve->kind == USER_VMA_KIND_MMAP_LAZY ||
                              ve->kind == USER_VMA_KIND_ELF_LOAD ||
@@ -2044,7 +2054,8 @@ static unsigned mm_mv_probe(const user_vma_t *v, int total, int g_cnt,
             if (ve->kind == USER_VMA_KIND_MMAP_LAZY && !ve->file)
                 f |= MV_SNAP_LAZY_ANON;
         } else {
-            if (ve->kind == USER_VMA_KIND_SHM)
+            if (ve->kind == USER_VMA_KIND_SHM ||
+                ve->kind == USER_VMA_KIND_SHM_ANON)
                 f |= MV_SNAP_SHARED;
             guard = 1;
         }
@@ -3249,6 +3260,8 @@ static int mm_ensure_soft_owned_writable(mm_t *mm, mm_t *share_cmp_mm,
      * there means fork/COW missed the parent's heap, and blank-fill corrupts
      * musl malloc (a_crash → hlt → #GP in tmux: server @ ~0x801xxx).
      */
+    if (user_vma_is_shared_anon_page_mm(mm, (uintptr_t)page))
+        return -1;
     {
         thread_t *t = thread_get_current_user();
         if (!t)
@@ -3638,7 +3651,13 @@ static int mm_make_private_range_bulk_zero_ex(mm_t *mm, uint64_t va_begin, uint6
         uint64_t want = mm_user_frame_pa(page);
         if (mm_map_4k_sharedaware_body(mm, share_l4, pg, want,
                                       PG_RW | PG_US | PG_SOFT_OWNED) != 0) {
-            mm_user_frame_put(page);
+            /* The sharedaware post-store verification can fail after the PTE
+             * was installed. In that case the PTE owns the reference; freeing
+             * it here would leave a dangling mapping and make rollback unsafe. */
+            uint64_t installed = 0;
+            if (mm_va_leaf_pa(mm, pg, &installed) != 0 ||
+                (installed & ~0xFFFULL) != (want & ~0xFFFULL))
+                mm_user_frame_put(page);
             goto out;
         }
         if (had_replaced &&

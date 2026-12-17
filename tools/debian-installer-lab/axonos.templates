@@ -1,0 +1,11 @@
+Template: axonos-installer/title
+Type: text
+Description: AxonOS installer (experimental)
+
+Template: axonos-installer/welcome
+Type: note
+Description: AxonOS installer frontend test
+ This screen uses the cdebconf newt frontend from Debian Installer.
+ .
+ This is a frontend test only. Disk installation, GRUB and reboot
+ have not yet been verified. No disks will be changed by this screen.

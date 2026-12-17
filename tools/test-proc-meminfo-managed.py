@@ -35,8 +35,8 @@ static size_t ramfs_high_page_free_pages(void) { return 2048; }
 static size_t ramfs_high_page_total_pages(void) { return 3072; }
 #endif
 #if defined(AXON_EXPERIMENTAL_HIGH_USER_FRAMES) && AXON_EXPERIMENTAL_HIGH_USER_FRAMES
-static int cpus = 1;
-static int smp_cpu_count(void) { return cpus; }
+static int single_cpu = 1;
+static int smp_single_cpu_execution(void) { return single_cpu; }
 static size_t frame_free_slots(void) { return 1200; }
 #endif
 ''' + function + r'''
@@ -52,7 +52,7 @@ int main(void) {
 #endif
 #if defined(AXON_EXPERIMENTAL_HIGH_USER_FRAMES) && AXON_EXPERIMENTAL_HIGH_USER_FRAMES
     assert(strstr(out, "MemAvailable:   4800 kB\n"));
-    cpus = 4;
+    single_cpu = 0;
     assert(procfs_show_meminfo(out, sizeof(out), NULL) > 0);
     assert(strstr(out, "MemAvailable:   1408 kB\n"));
 #else

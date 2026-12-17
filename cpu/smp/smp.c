@@ -12,6 +12,7 @@
 #include <syscall.h>
 #include <idt.h>
 #include <apic_timer.h>
+#include <pit.h>
 
 #define MSR_IA32_TSC_AUX 0xC0000103u
 
@@ -202,6 +203,16 @@ int smp_cpu_count(void) {
         return smp_ncpus;
 }
 
+int smp_single_cpu_execution(void) {
+#if AXON_BOOT_ENABLE_APS
+        /* Topology is finalized before APs and user tasks are started. */
+        return smp_ncpus == 1;
+#else
+        /* Configured vCPUs other than the BSP are never started. */
+        return 1;
+#endif
+}
+
 int smp_have_acpi_cpu_topology(void) {
         return smp_topology_from_madt;
 }
@@ -237,6 +248,22 @@ void smp_ipi_reschedule(int target_logical_cpu) {
 }
 
 void smp_ap_entry(void);
+
+#if defined(AXON_EXPERIMENTAL_SMP) && AXON_EXPERIMENTAL_SMP
+/* Interrupts must already be enabled. Bound the wait by both the clock and a
+ * spin budget so a stopped or unreliable clock cannot block AP bring-up. */
+static int smp_wait_for_local_timer(int cpu, uint64_t before) {
+        uint64_t start_ms = pit_get_time_ms();
+        for (uint64_t spins = 0; spins < 100000000ull; spins++) {
+                if (apic_timer_ticks_for_cpu(cpu) != before)
+                        return 1;
+                if (pit_get_time_ms() - start_ms >= 1000ull)
+                        return 0;
+                asm volatile("pause" ::: "memory");
+        }
+        return 0;
+}
+#endif
 
 /* Millisecond-scale busy wait from TSC; works with IF=0 (unlike pit_sleep_ms + timer_ticks). */
 static void smp_mdelay_tsc(unsigned ms) {
@@ -306,7 +333,7 @@ void smp_boot_aps(void) {
         invlpg((void *)(uintptr_t)SMP_TRAMPOLINE_PHYS);
         asm volatile("wbinvd" ::: "memory");
 
-        smp_online_mask |= 1u;
+        __atomic_fetch_or(&smp_online_mask, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&smp_started_mask, 1u, __ATOMIC_RELEASE);
 
         uint64_t cr4 = 0;
@@ -426,7 +453,7 @@ void smp_ap_entry(void) {
 
         apic_ap_enable_local();
 #if defined(AXON_EXPERIMENTAL_SMP) && AXON_EXPERIMENTAL_SMP
-        apic_timer_start_secondary((int)cpu);
+        int local_timer_programmed = apic_timer_start_secondary((int)cpu) == 0;
 #endif
         __atomic_or_fetch(&smp_started_mask, 1u << cpu, __ATOMIC_RELEASE);
 
@@ -436,16 +463,26 @@ void smp_ap_entry(void) {
 #if defined(AXON_EXPERIMENTAL_SMP) && AXON_EXPERIMENTAL_SMP
         /* Without a local clockevent the idle AP can sleep forever and an
          * executing user task cannot be preempted. Do not advertise it. */
-        if (!apic_timer_is_running()) {
+        if (!local_timer_programmed) {
                 klogprintf("SMP: CPU %u parked: no local timer\n", cpu);
                 for (;;) asm volatile("cli; hlt" ::: "memory");
         }
-#endif
-        /* A CPU advertised as online must be able to receive IPIs. */
+        /* Verify delivery, not merely that the local registers were written.
+         * The timer handler does not schedule an AP until its online bit is set. */
+        uint64_t timer_before = apic_timer_ticks_for_cpu((int)cpu);
         asm volatile("sti" ::: "memory");
+        if (!smp_wait_for_local_timer((int)cpu, timer_before)) {
+                klogprintf("SMP: CPU %u parked: no local timer interrupt\n", cpu);
+                for (;;) asm volatile("cli; hlt" ::: "memory");
+        }
         __atomic_or_fetch(&smp_online_mask, 1u << cpu, __ATOMIC_RELEASE);
         for (;;) {
                 thread_schedule();
                 asm volatile("sti; hlt" ::: "memory");
         }
+#else
+        /* An AP forced on in a non-SMP build has no local scheduler timer. */
+        klogprintf("SMP: CPU %u parked: experimental SMP disabled\n", cpu);
+        for (;;) asm volatile("cli; hlt" ::: "memory");
+#endif
 }

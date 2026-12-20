@@ -81,6 +81,14 @@ static void read_pages(struct squashfs_sb *s, const char *path) {
         assert(sq_file_read(s, &ino, out, sizeof(out), 0xca000, &n) == 0);
         assert(n == sizeof(out));
     }
+    if (strstr(path, "libsystemd-shared-257.so")) {
+        static const size_t offsets[] = {0x8b000, 0x21b000, 0x173000};
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+            assert(offsets[i] < ino.file_size);
+            assert(sq_file_read(s, &ino, out, sizeof(out), offsets[i], &n) == 0);
+            assert(n == sizeof(out));
+        }
+    }
     for (size_t off = 0; off < ino.file_size; off += sizeof(out)) {
         assert(sq_file_read(s, &ino, out, sizeof(out), off, &n) == 0);
         size_t remaining = ino.file_size - off;
@@ -130,9 +138,15 @@ int main(int argc, char **argv) {
     test_usr_merge(s, atoi(argv[2]));
     if (atoi(argv[3])) {
         read_pages(s, "/usr/bin/busybox");
+        read_pages(s, "/usr/lib/x86_64-linux-gnu/libc.so.6");
+        read_pages(s, "/usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-257.so");
+        read_pages(s, "/usr/lib/systemd/system-generators/systemd-sysv-generator");
+        read_pages(s, "/usr/lib/systemd/systemd");
         read_pages(s, "/usr/lib/systemd/systemd");
     } else {
         read_pages(s, "/usr/lib/x86_64-linux-gnu/libc.so.6");
+        read_pages(s, "/usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-257.so");
+        read_pages(s, "/usr/lib/systemd/system-generators/systemd-sysv-generator");
         read_pages(s, "/usr/lib/systemd/systemd");
         read_pages(s, "/usr/sbin/openrc");
         read_pages(s, "/lib/librc.so.1");

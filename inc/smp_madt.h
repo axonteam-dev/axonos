@@ -4,8 +4,8 @@
 #include <stdint.h>
 #include <smp.h>
 
-/* mb_magic/mb_info: Multiboot2 for scanning ACPI regions in mmap (VMware puts RSDP there). */
+/* Use the ACPI RSDP physical pointer from Linux boot_params, then BIOS scan. */
 int smp_madt_enumerate(uint8_t bsp_apic, int *out_n, uint8_t out_map[SMP_MAX_CPUS],
-		       uint32_t mb_magic, uint64_t mb_info);
+		       uint64_t linux_boot_params_phys);
 
 #endif

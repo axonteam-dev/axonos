@@ -2,15 +2,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Addresses describe the actual physical locations, including the entire live
- * Linux-protocol probe image. The caller owns and bounds all readable inputs.
- * This only prepares tags; it does not authorize or perform a kernel jump. */
-struct linux_bridge_locations {
-    uint32_t params, cmdline, bridge_start, bridge_end, output;
-};
-int linux_bridge_build(const uint8_t *params, const char *cmdline,
-                       const struct linux_bridge_locations *loc,
-                       uint8_t *output, size_t capacity);
+/* Validate the Linux x86 boot_params handed off by a Linux-protocol loader. */
+int linux_bootparams_validate(const uint8_t *params, const char *cmdline);
 
 struct linux_bridge_range {
     uint64_t start, end; /* half-open physical interval */

@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <vbe.h>
+#include <bootmem.h>
 
 char sys_cpu_name[64] = "Unknown CPU";
 int sys_ram_mb = -1;
@@ -55,178 +56,51 @@ static void normalize_hv_vendor(const char *raw, char *out_name, size_t out_name
     out_prefix[pi] = '\0';
 }
 
-/* Multiboot2 memory map entry (tag type 6), layout per spec */
-typedef struct {
-    uint64_t addr;
-    uint64_t len;
-    uint32_t type;
-    uint32_t zero;
-} __attribute__((packed)) mb2_mmap_entry_t;
-
-/* Parse Multiboot2 tags and try to compute total available RAM (MB) from MEMMAP.
-   Returns -1 if not available. */
-static int mb2_total_ram_mb(uint64_t multiboot_info_ptr) {
-    if (multiboot_info_ptr == 0) return -1;
-    uint8_t *p = (uint8_t*)(uintptr_t)multiboot_info_ptr;
-    uint32_t total_size = *(uint32_t*)p;
-    if (total_size < 16 || total_size > (64u * 1024u * 1024u)) return -1;
-
-    uint32_t off = 8;
-    uint64_t best_bytes = 0;
-    int found_memmap = 0;
-    uint32_t mem_lower = 0, mem_upper = 0;
-    int found_basic = 0;
-
-    while (off + 8 <= total_size) {
-        uint32_t tag_type = *(uint32_t*)(p + off);
-        uint32_t tag_size = *(uint32_t*)(p + off + 4);
-        if (tag_size < 8) break;
-        if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size) break;
-        if (tag_type == 0) break; /* end tag */
-
-        if (tag_type == 6 && tag_size >= 16) {
-            /* MEMORY_MAP */
-            uint32_t entry_size = *(uint32_t*)(p + off + 8);
-            /* entry_version at off+12 (unused) */
-            if (entry_size < sizeof(mb2_mmap_entry_t)) {
-                /* spec says 24 bytes; bail out rather than mis-parse */
-                found_memmap = 0;
-            } else {
-                uint32_t entries_off = off + 16;
-                uint32_t entries_end = off + tag_size;
-                uint64_t total = 0;
-                for (uint32_t eoff = entries_off; eoff + entry_size <= entries_end; eoff += entry_size) {
-                    mb2_mmap_entry_t *e = (mb2_mmap_entry_t*)(p + eoff);
-                    /* type==1 means available RAM */
-                    if (e->type == 1) total += e->len;
-                }
-                best_bytes = total;
-                found_memmap = (best_bytes > 0);
-            }
-        } else if (tag_type == 4 && tag_size >= 16) {
-            /* BASIC_MEMINFO (mem_lower/mem_upper in KB) */
-            mem_lower = *(uint32_t*)(p + off + 8);
-            mem_upper = *(uint32_t*)(p + off + 12);
-            found_basic = 1;
-        }
-
-        off += (tag_size + 7) & ~7u; /* 8-byte alignment */
-    }
-
-    if (found_memmap) {
-        return (int)(best_bytes / (1024ULL * 1024ULL));
-    }
-    if (found_basic) {
-        /* mem_upper is KB above 1MB. Add 1MB to get total MB estimate. */
-        uint64_t total_kb = (uint64_t)mem_upper + 1024ULL;
-        (void)mem_lower; /* usually ~640KB, ignore for a stable "installed RAM" estimate */
-        return (int)(total_kb / 1024ULL);
-    }
-    return -1;
+static uint32_t sysinfo_read32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-uint64_t sysinfo_identity_usable_end(uint64_t multiboot_info_ptr) {
-    const uint64_t identity_limit = 0x100000000ULL;
-    if (multiboot_info_ptr == 0) return 0;
-    uint8_t *p = (uint8_t *)(uintptr_t)multiboot_info_ptr;
-    uint32_t total_size = *(uint32_t *)p;
-    if (total_size < 16 || total_size > (64u * 1024u * 1024u)) return 0;
-
-    uint32_t off = 8;
-    while (off + 8 <= total_size) {
-        uint32_t tag_type = *(uint32_t *)(p + off);
-        uint32_t tag_size = *(uint32_t *)(p + off + 4);
-        if (tag_size < 8 || (uint64_t)off + tag_size > total_size) break;
-        if (tag_type == 0) break;
-        if (tag_type == 6 && tag_size >= 16) {
-            uint32_t entry_size = *(uint32_t *)(p + off + 8);
-            if (entry_size < sizeof(mb2_mmap_entry_t)) return 0;
-            uint64_t best = 0;
-            for (uint32_t eoff = off + 16;
-                 eoff + entry_size <= off + tag_size; eoff += entry_size) {
-                mb2_mmap_entry_t *e = (mb2_mmap_entry_t *)(p + eoff);
-                if (e->type != 1 || e->len == 0 || e->addr >= identity_limit)
-                    continue;
-                uint64_t end = e->addr + e->len;
-                if (end <= e->addr) continue;
-                if (end > identity_limit) end = identity_limit;
-                if (end > best) best = end;
-            }
-            return best;
-        }
-        off += (tag_size + 7u) & ~7u;
-    }
-    return 0;
+uint64_t sysinfo_identity_usable_end(uint64_t boot_params_phys)
+{
+    struct bootmem map;
+    if (!boot_params_phys ||
+        bootmem_from_linux_e820(&map, (const void *)(uintptr_t)boot_params_phys,
+                                4096, 0x100000000ULL) != 0)
+        return 0;
+    uint64_t end = 0;
+    for (size_t i = 0; i < map.count; i++)
+        if (map.ranges[i].end > end)
+            end = map.ranges[i].end;
+    return end;
 }
 
-static int mb2_has_efi_tag(uint64_t multiboot_info_ptr) {
-    if (multiboot_info_ptr == 0) return 0;
-    uint8_t *p = (uint8_t*)(uintptr_t)multiboot_info_ptr;
-    uint32_t total_size = *(uint32_t*)p;
-    if (total_size < 16 || total_size > (64u * 1024u * 1024u)) return 0;
-    uint32_t off = 8;
-    while (off + 8 <= total_size) {
-        uint32_t tag_type = *(uint32_t*)(p + off);
-        uint32_t tag_size = *(uint32_t*)(p + off + 4);
-        if (tag_size < 8) break;
-        if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size) break;
-        if (tag_type == 0) break;
-        if (tag_type == 11 || tag_type == 12 || tag_type == 17 ||
-            tag_type == 18 || tag_type == 19 || tag_type == 20)
-            return 1;
-        off += (tag_size + 7) & ~7u;
-    }
-    return 0;
-}
-
-/* Print BIOS e820-like map from Multiboot2 MEMORY_MAP (tag 6).
-   Prints lines similar to Linux: "BIOS-e820: [mem 0x...-0x...] usable" */
-void sysinfo_print_e820(uint32_t multiboot_magic, uint64_t multiboot_info_ptr) {
-    if (multiboot_info_ptr == 0) return;
-    if (multiboot_magic != 0x36d76289u) return; /* only Multiboot2 handled here */
-    uint8_t *p = (uint8_t*)(uintptr_t)multiboot_info_ptr;
-    uint32_t total_size = *(uint32_t*)p;
-    if (total_size < 16 || total_size > (64u * 1024u * 1024u)) return;
-
-    uint32_t off = 8;
-    int printed_header = 0;
-    while (off + 8 <= total_size) {
-        uint32_t tag_type = *(uint32_t*)(p + off);
-        uint32_t tag_size = *(uint32_t*)(p + off + 4);
-        if (tag_size < 8) break;
-        if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size) break;
-        if (tag_type == 0) break; /* end tag */
-
-        if (tag_type == 6 && tag_size >= 16) {
-            /* MEMORY_MAP */
-            uint32_t entry_size = *(uint32_t*)(p + off + 8);
-            if (entry_size >= sizeof(mb2_mmap_entry_t)) {
-                uint32_t entries_off = off + 16;
-                uint32_t entries_end = off + tag_size;
-                if (!printed_header) {
-                    klogprintf("BIOS-provided physical RAM map:\n");
-                    printed_header = 1;
-                }
-                for (uint32_t eoff = entries_off; eoff + entry_size <= entries_end; eoff += entry_size) {
-                    mb2_mmap_entry_t *e = (mb2_mmap_entry_t*)(p + eoff);
-                    uint64_t start = e->addr;
-                    uint64_t end = (e->len == 0) ? (e->addr) : (e->addr + e->len - 1);
-                    const char *type_str = "reserved";
-                    switch (e->type) {
-                        case 1: type_str = "usable"; break;
-                        case 2: type_str = "reserved"; break;
-                        case 3: type_str = "ACPI data"; break;
-                        case 4: type_str = "ACPI NVS"; break;
-                        case 5: type_str = "badram"; break;
-                        default: type_str = "reserved"; break;
-                    }
-                    klogprintf("BIOS-e820: [mem 0x%016llx-0x%016llx] %s\n",
-                            (unsigned long long)start, (unsigned long long)end, type_str);
-                }
-            }
-        }
-
-        off += (tag_size + 7) & ~7u; /* 8-byte alignment */
+void sysinfo_print_e820(uint64_t boot_params_phys)
+{
+    const uint8_t *p = (const uint8_t *)(uintptr_t)boot_params_phys;
+    if (!p)
+        return;
+    unsigned count = p[0x1e8];
+    if (!count || count > 128)
+        return;
+    klogprintf("Linux boot protocol E820 physical RAM map:\n");
+    for (unsigned i = 0; i < count; i++) {
+        const uint8_t *e = p + 0x2d0 + i * 20;
+        uint64_t start = (uint64_t)sysinfo_read32(e) |
+                         (uint64_t)sysinfo_read32(e + 4) << 32;
+        uint64_t len = (uint64_t)sysinfo_read32(e + 8) |
+                       (uint64_t)sysinfo_read32(e + 12) << 32;
+        uint32_t type = sysinfo_read32(e + 16);
+        if (!len || len > UINT64_MAX - start)
+            continue;
+        const char *type_str = type == 1 ? "usable" :
+                               type == 3 ? "ACPI data" :
+                               type == 4 ? "ACPI NVS" :
+                               type == 5 ? "badram" : "reserved";
+        klogprintf("BIOS-e820: [mem 0x%016llx-0x%016llx] %s\n",
+                   (unsigned long long)start,
+                   (unsigned long long)(start + len - 1), type_str);
     }
 }
 
@@ -237,7 +111,7 @@ static void cpuid(uint32_t leaf, uint32_t subleaf, uint32_t *a, uint32_t *b, uin
                  : "a"(leaf), "c"(subleaf));
 }
 
-void sysinfo_init(uint32_t multiboot_magic, uint64_t multiboot_info_ptr) {
+void sysinfo_init(uint64_t boot_params_phys) {
     // Попытка получить бренд-строку (0x80000002..0x80000004)
     uint32_t a,b,c,d;
     uint32_t max_ext = 0;
@@ -262,16 +136,13 @@ void sysinfo_init(uint32_t multiboot_magic, uint64_t multiboot_info_ptr) {
         sys_cpu_name[12] = '\0';
     }
 
-    // Определяем тип загрузки: Multiboot2 может прийти как через BIOS, так и через UEFI.
-    if (multiboot_magic == 0x36d76289u && multiboot_info_ptr != 0 && mb2_has_efi_tag(multiboot_info_ptr)) {
+    const uint8_t *boot_params = (const uint8_t *)(uintptr_t)boot_params_phys;
+    if (boot_params && sysinfo_read32(boot_params + 0x1c0) == 0x34364c45u) {
         sys_pc_type = 0;
-        strncpy(sys_boot_mode_name, "UEFI/Multiboot2", sizeof(sys_boot_mode_name) - 1);
-    } else if (multiboot_magic == 0x36d76289u && multiboot_info_ptr != 0) {
+        strncpy(sys_boot_mode_name, "UEFI/Linux", sizeof(sys_boot_mode_name) - 1);
+    } else if (boot_params) {
         sys_pc_type = 1;
-        strncpy(sys_boot_mode_name, "BIOS/Multiboot2", sizeof(sys_boot_mode_name) - 1);
-    } else if (multiboot_magic == 0x2BADB002u && multiboot_info_ptr != 0) {
-        sys_pc_type = 1;
-        strncpy(sys_boot_mode_name, "BIOS/Multiboot", sizeof(sys_boot_mode_name) - 1);
+        strncpy(sys_boot_mode_name, "BIOS/Linux", sizeof(sys_boot_mode_name) - 1);
     } else {
         sys_pc_type = 0;
         strncpy(sys_boot_mode_name, "unknown", sizeof(sys_boot_mode_name) - 1);
@@ -312,31 +183,17 @@ void sysinfo_init(uint32_t multiboot_magic, uint64_t multiboot_info_ptr) {
         }
     }
 
-    // Попробуем извлечь объём памяти из multiboot structures
+    // Sum normalized usable E820 ranges; overlapping firmware entries count once.
     sys_ram_mb = -1;
-    if (multiboot_info_ptr != 0) {
-        // Для multiboot1 структура: flags(0), mem_lower(4), mem_upper(8)
-        if (multiboot_magic == 0x2BADB002u) {
-            uint32_t *mb = (uint32_t*)(uintptr_t)multiboot_info_ptr;
-            uint32_t flags = mb[0];
-            if (flags & 0x1) {
-                uint32_t mem_lower = mb[1];
-                uint32_t mem_upper = mb[2];
-                /* mem_upper is KB above 1MB; add 1MB to get total MB estimate */
-                uint32_t total_kb = mem_upper + 1024u;
-                (void)mem_lower;
-                sys_ram_mb = (int)(total_kb / 1024u);
-            }
+    if (boot_params_phys) {
+        struct bootmem map;
+        if (bootmem_from_linux_e820(&map, boot_params, 4096, 1ULL << 52) == 0) {
+            uint64_t bytes = 0;
+            for (size_t i = 0; i < map.count; i++)
+                bytes += map.ranges[i].end - map.ranges[i].start;
+            uint64_t mib = bytes / (1024ULL * 1024ULL);
+            sys_ram_mb = mib > 0x7fffffffULL ? 0x7fffffff : (int)mib;
         }
-        // Для multiboot2: информация начинается с total_size (uint32) и reserved (uint32), затем теги
-        else if (multiboot_magic == 0x36d76289u) {
-            sys_ram_mb = mb2_total_ram_mb(multiboot_info_ptr);
-        }
-    }
-    if (sys_ram_mb <= 0 && multiboot_info_ptr != 0) {
-        uint64_t iend = sysinfo_identity_usable_end(multiboot_info_ptr);
-        if (iend >= (16ULL * 1024ULL * 1024ULL))
-            sys_ram_mb = (int)(iend / (1024ULL * 1024ULL));
     }
     /* VBE init moved to kernel_main (heap not yet initialized here) */
 }
@@ -566,4 +423,3 @@ const char* sysinfo_hypervisor_name(void) { return sys_hv_name; }
 int sysinfo_is_hypervisor(void) { return sys_hv_present; }
 uint64_t sysinfo_tsc_hz_hint(void) { return sys_tsc_hz_hint_value; }
 int sysinfo_tsc_hz_hint_is_exact(void) { return sys_tsc_hz_hint_exact; }
-

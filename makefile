@@ -11,14 +11,14 @@ GRUB_DIR := $(ISO_BOOT)/grub
 KERNEL_SRC := kernel.asm
 KERNEL_OBJ := $(BUILD_DIR)/kernel.o
 KERNEL_ELF := $(BUILD_DIR)/axonos.elf
+LINUX_IMAGE := $(BUILD_DIR)/axon
 PAYLOAD_ELF := $(BUILD_DIR)/axonos.payload.elf
 PAYLOAD_LZ4 := $(BUILD_DIR)/payload.lz4
 PAYLOAD_BLOB_OBJ := $(BUILD_DIR)/payload_blob.o
 PAYLOAD_LZ4_SYM := $(subst -,_,$(subst .,_,$(subst /,_,$(PAYLOAD_LZ4))))
 KERNEL_BIN := $(BUILD_DIR)/kernel.bin
-MULTIBOOT_SRC := multiboot.asm
-MULTIBOOT_OBJ := $(BUILD_DIR)/multiboot.o
-MULTIBOOT_BIN := $(BUILD_DIR)/multiboot.bin
+LINUX_STUB_SRC := linux_stub.asm
+LINUX_STUB_OBJ := $(BUILD_DIR)/linux_stub.o
 ISO_IMAGE := $(BUILD_DIR)/axonos.iso
 STUB_SRC := boot/kzip_stub.c
 STUB_OBJ := $(BUILD_DIR)/$(STUB_SRC:.c=.c.o)
@@ -66,9 +66,9 @@ ASMOBJS := $(patsubst %.asm,$(BUILD_DIR)/%.asm.o,$(ASMSRCS))
 SSRCS := $(shell find $(SOURCE_DIRS) -type f -name '*.S' -print | sort)
 SOBJS := $(patsubst %.S,$(BUILD_DIR)/%.S.o,$(SSRCS))
 
-MULTIBOOT_SRC := $(filter %/multiboot.asm,$(ASMSRCS))
-MULTIBOOT_OBJ := $(if $(MULTIBOOT_SRC),$(BUILD_DIR)/$(MULTIBOOT_SRC:.asm=.asm.o),)
-OTHER_ASM_OBJS := $(filter-out $(MULTIBOOT_OBJ) $(BUILD_DIR)/cpu/smp/ap_trampoline.asm.o,$(ASMOBJS))
+LINUX_STUB_SRC := $(filter %/linux_stub.asm,$(ASMSRCS))
+LINUX_STUB_OBJ := $(if $(LINUX_STUB_SRC),$(BUILD_DIR)/$(LINUX_STUB_SRC:.asm=.asm.o),)
+OTHER_ASM_OBJS := $(filter-out $(LINUX_STUB_OBJ) $(BUILD_DIR)/cpu/smp/ap_trampoline.asm.o,$(ASMOBJS))
 PAYLOAD_COBJS := $(filter-out $(STUB_OBJ),$(COBJS))
 
 AP_TRAMP_BIN := $(BUILD_DIR)/ap_trampoline.bin
@@ -140,7 +140,7 @@ olddefconfig: $(KCONFIG_HOST_DIR)/conf
 for-production:
 	@$(MAKE) CONFIG_FILE=config.production.cfg OPTFLAGS='-O0 -g0' iso
 
-kernel: $(KERNEL_BIN)
+kernel: $(LINUX_IMAGE)
 	@if grep -qx 'AUTOFS_FS=m' "$(AUTO_CONF)"; then \
 		$(MAKE) autofs4-module BUILD_DIR="$(BUILD_DIR)" CONFIG_FILE="$(CONFIG_FILE)"; \
 	fi
@@ -315,13 +315,19 @@ $(PAYLOAD_BLOB_OBJ): $(PAYLOAD_LZ4)
 		"$@"
 	@$(call mark_noexecstack,$@)
 
-$(KERNEL_ELF): $(MULTIBOOT_OBJ) $(STUB_OBJ) $(BUILD_DIR)/mem/bootmem.c.o $(PAYLOAD_BLOB_OBJ) linker.stub.ld
+$(KERNEL_ELF): $(LINUX_STUB_OBJ) $(STUB_OBJ) $(BUILD_DIR)/mem/bootmem.c.o $(PAYLOAD_BLOB_OBJ) linker.stub.ld
 	@mkdir -p $(BUILD_DIR)
 	@echo "LD		$@"
 	@ld $(LDFLAGS) -T linker.stub.ld -o $@ $(filter %.o,$^)
 
 $(KERNEL_BIN): $(KERNEL_ELF)
 	@objcopy -O binary $< $@
+
+$(LINUX_IMAGE): $(KERNEL_ELF) tools/linux-boot-lab/build-image.py
+	@mkdir -p $(BUILD_DIR)
+	@tmp="$@.tmp"; rm -f "$$tmp"; \
+	python3 tools/linux-boot-lab/build-image.py --build-dir "$(BUILD_DIR)" "$$tmp" && \
+	mv -f "$$tmp" "$@"
 
 $(GRUB_DIR)/grub.cfg: | $(GRUB_DIR)
 	@echo "Missing $@: restore the tracked GRUB configuration" >&2
@@ -336,7 +342,7 @@ $(GRUB_DIR):
 # Debian/glibc + systemd is the default image. The source initfs stays untouched.
 iso: kernel
 	@echo "ISO: checking initfs cache; repacking on a cache miss may take several minutes"
-	@tools/build-glibc-iso.sh $(ISO_IMAGE) $(KERNEL_ELF)
+	@tools/build-glibc-iso.sh $(ISO_IMAGE) $(LINUX_IMAGE)
 
 glibc-iso: iso
 

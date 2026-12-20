@@ -85,7 +85,7 @@ static void boot_free_tables(void)
     while (tables.count) kfree(tables.raw[--tables.count]);
 }
 
-int direct_map_boot_install(uint32_t magic, const void *info)
+int direct_map_boot_install(const void *linux_boot_params)
 {
     uint32_t eax, ebx, ecx, edx, maxleaf;
     uint64_t cr4, efer, limit, entry, cr3;
@@ -106,7 +106,7 @@ int direct_map_boot_install(uint32_t magic, const void *info)
     if (bits < 32 || bits > 52) return -1;
     limit = 1ULL << bits;
     if (limit > DIRECT_MAP_SIZE) limit = DIRECT_MAP_SIZE;
-    if (bootmem_from_multiboot(&ram, magic, info, limit) != 0) return -1;
+    if (bootmem_from_linux_e820(&ram, linux_boot_params, 4096, limit) != 0) return -1;
     DM_BOOT_TRACE("bootmem-ready");
     cr3 = paging_read_cr3() & PG_ADDR_MASK;
     if (!cr3 || cr3 >= MMIO_IDENTITY_LIMIT) return -1;

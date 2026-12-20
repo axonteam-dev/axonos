@@ -728,6 +728,8 @@ static int init_verbose_trace;
  * broken loader cannot saturate the debug port. */
 static int mmap_failure_trace;
 static unsigned mmap_failure_trace_count;
+/* Explicitly enabled only for disposable journald investigations. */
+static int journal_syscall_trace;
 
 void syscall_configure_init_trace(const char *cmdline) {
     if (!cmdline)
@@ -743,6 +745,9 @@ void syscall_configure_init_trace(const char *cmdline) {
         if ((size_t)(p - start) == sizeof("mmap.trace=1") - 1 &&
             memcmp(start, "mmap.trace=1", sizeof("mmap.trace=1") - 1) == 0)
             mmap_failure_trace = 1;
+        if ((size_t)(p - start) == sizeof("journal.trace=1") - 1 &&
+            memcmp(start, "journal.trace=1", sizeof("journal.trace=1") - 1) == 0)
+            journal_syscall_trace = 1;
     }
 }
 
@@ -19331,7 +19336,18 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                 resolve_kernel_path(cur, kpath, path, sizeof(path));
                 kfree(kpath);
                 struct fs_driver *md = fs_get_mount_driver(path);
-                if (md && md->ops && md->ops->name && strcmp(md->ops->name, "fat32") == 0) {
+                if (md && md->ops && md->ops->name && strcmp(md->ops->name, "ext2") == 0) {
+                    struct ext2_statfs_info es;
+                    if (ext2_statfs(&es) != 0) return ret_err(EIO);
+                    ksf.f_type = EXT2_SUPER_MAGIC;
+                    ksf.f_bsize = ksf.f_frsize = es.block_size;
+                    ksf.f_blocks = es.blocks;
+                    ksf.f_bfree = es.free_blocks;
+                    ksf.f_bavail = es.available_blocks;
+                    ksf.f_files = es.files;
+                    ksf.f_ffree = es.free_files;
+                    if (fs_mount_is_readonly(path)) ksf.f_flags |= 1;
+                } else if (md && md->ops && md->ops->name && strcmp(md->ops->name, "fat32") == 0) {
                     if (fat32_statfs(&ksf) != 0) return ret_err(EIO);
                 } else if (md && md->ops && md->ops->name) {
                     if (strcmp(md->ops->name, "proc") == 0 || strcmp(md->ops->name, "procfs") == 0) {
@@ -19375,7 +19391,18 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
              * not whichever mount currently covers its remembered path. */
             struct fs_driver *md = fs_get_file_driver(ff);
             if (!md && ff->path) md = fs_get_mount_driver(ff->path);
-            if (md && md->ops && md->ops->name && strcmp(md->ops->name, "fat32") == 0) {
+            if (md && md->ops && md->ops->name && strcmp(md->ops->name, "ext2") == 0) {
+                struct ext2_statfs_info es;
+                if (ext2_statfs(&es) != 0) return ret_err(EIO);
+                ksf.f_type = EXT2_SUPER_MAGIC;
+                ksf.f_bsize = ksf.f_frsize = es.block_size;
+                ksf.f_blocks = es.blocks;
+                ksf.f_bfree = es.free_blocks;
+                ksf.f_bavail = es.available_blocks;
+                ksf.f_files = es.files;
+                ksf.f_ffree = es.free_files;
+                if (ff->path && fs_mount_is_readonly(ff->path)) ksf.f_flags |= 1;
+            } else if (md && md->ops && md->ops->name && strcmp(md->ops->name, "fat32") == 0) {
                 if (fat32_statfs(&ksf) != 0) return ret_err(EIO);
             } else if (ff->path && strncmp(ff->path, "/dev/pts", 8) == 0 &&
                        (ff->path[8] == '\0' || ff->path[8] == '/')) {
@@ -19551,8 +19578,13 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
             if (kname) kfree(kname);
             return ret_err(ENOSYS);
         }
-        case 162: { /* sync() — drain async block I/O before reboot (BusyBox calls this without -f). */
+        case 162: { /* Linux sync() has no userspace error return. */
             iothread_drain();
+            int fs_result = ext2_sync_mount();
+            int disk_result = disk_flush_dirty();
+            if (fs_result < 0 || disk_result < 0)
+                klogprintf("sync: writeback failed ext2=%d disk=%d\n",
+                           fs_result, disk_result);
             return 0;
         }
         case 270: {
@@ -24521,10 +24553,24 @@ kfree(path);
 
             /* Synthesize linux_dirent64 records into a kernel buffer, then copy to userspace.
                This avoids exposing malformed driver records directly to libc. */
-            uint8_t kbuf[1024];
-            ssize_t rr = fs_readdir_next(f, kbuf, sizeof(kbuf));
-            if (rr < 0) return ret_err(rr == -1 ? EIO : (int)(-rr));
-            if (rr == 0) return 0;
+            /* An ext2 directory record can span the whole 4096-byte block,
+             * even when its name is short. Reading only 1024 bytes made the
+             * final entry look like EOF and hid it from userspace. Allocate
+             * both buffers before advancing the directory stream. */
+            size_t out_cap = count < 4096 ? count : 4096;
+            uint8_t *kbuf = (uint8_t*)kmalloc(4096);
+            uint8_t *outbuf = (uint8_t*)kmalloc(out_cap);
+            if (!kbuf || !outbuf) {
+                kfree(kbuf);
+                kfree(outbuf);
+                return ret_err(ENOMEM);
+            }
+            ssize_t rr = fs_readdir_next(f, kbuf, 4096);
+            if (rr <= 0) {
+                kfree(kbuf);
+                kfree(outbuf);
+                return rr < 0 ? ret_err(rr == -1 ? EIO : (int)(-rr)) : 0;
+            }
 
             /* Directory stream offset at the start of this batch (Linux d_off cookie). */
             off_t batch_start = f->pos - (off_t)rr;
@@ -24532,10 +24578,6 @@ kfree(path);
 
             size_t in_off = 0;
             size_t out_off = 0;
-            size_t out_cap = count < 4096 ? count : 4096;
-            uint8_t *outbuf = (uint8_t*)kmalloc(out_cap);
-            if (!outbuf) return ret_err(ENOMEM);
-
             int dent_iters = 0;
             while (in_off + 8 <= (size_t)rr) {
                 struct ext2_dir_entry *de = (struct ext2_dir_entry*)(kbuf + in_off);
@@ -24593,19 +24635,18 @@ kfree(path);
                         if (plen == 0 || fullpath[plen-1] != '/') fullpath[plen++] = '/';
                         memcpy(fullpath + plen, nm, nlen);
                         fullpath[plen + nlen] = '\0';
-                        struct fs_file *ef = fs_open(fullpath);
-                        if (ef) {
-                            struct stat st;
-                            if (vfs_fstat(ef, &st) == 0) {
-                                if ((uint64_t)st.st_ino != 0) {
-                                    out_ino = (uint64_t)st.st_ino;
-                                }
-                                if ((st.st_mode & S_IFDIR) == S_IFDIR) out_type = EXT2_FT_DIR;
-                                else if ((st.st_mode & S_IFCHR) == S_IFCHR) out_type = EXT2_FT_CHRDEV;
-                                else if ((st.st_mode & S_IFBLK) == S_IFBLK) out_type = EXT2_FT_BLKDEV;
-                                else out_type = EXT2_FT_REG_FILE;
+                        struct stat st;
+                        if (vfs_lstat(fullpath, &st) == 0) {
+                            if ((uint64_t)st.st_ino != 0)
+                                out_ino = (uint64_t)st.st_ino;
+                            if (out_type == EXT2_FT_UNKNOWN) {
+                                unsigned mode = st.st_mode & 0170000u;
+                                if (mode == S_IFDIR) out_type = EXT2_FT_DIR;
+                                else if (mode == S_IFCHR) out_type = EXT2_FT_CHRDEV;
+                                else if (mode == S_IFBLK) out_type = EXT2_FT_BLKDEV;
+                                else if (mode == 0120000u) out_type = EXT2_FT_SYMLINK;
+                                else if (mode == S_IFREG) out_type = EXT2_FT_REG_FILE;
                             }
-                            fs_file_free(ef);
                         }
                     }
                 }
@@ -24613,6 +24654,7 @@ kfree(path);
                 if ((++dent_iters & 3) == 0) {
                     thread_cond_resched();
                     if (thread_has_interrupt_signal(cur)) {
+                        kfree(kbuf);
                         kfree(outbuf);
                         return ret_err(EINTR);
                     }
@@ -24662,6 +24704,12 @@ kfree(path);
             /* Rewind directory position so next getdents64 re-reads the partial entry */
             if (in_off < (size_t)rr)
                 f->pos -= (rr - (off_t)in_off);
+            kfree(kbuf);
+
+            if (out_off == 0 && in_off == 0) {
+                kfree(outbuf);
+                return ret_err(EINVAL);
+            }
 
             /* copy synthesized data to user buffer per-record (safer) */
             size_t wrote = 0;
@@ -25450,6 +25498,11 @@ kfree(path);
             while (n > 1 && target[n - 1] == '/') target[--n] = '\0';
 
             struct fs_driver *drv = fs_get_mount_driver(target);
+            if (drv && drv->ops && drv->ops->name &&
+                (strcmp(drv->ops->name, "ext2") == 0 ||
+                 strcmp(drv->ops->name, "ext3") == 0) &&
+                ext2_has_open_files())
+                return ret_err(EBUSY);
             int rc = fs_unmount(target);
             if (rc != 0) return ret_err(EINVAL);
 
@@ -27239,7 +27292,8 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
             (unsigned long long)a1, (unsigned long long)a2,
             (unsigned long long)a3, (unsigned long long)a4);
     }
-    if (trace_t && trace_t->name[0] && strstr(trace_t->name, "systemd-journal") &&
+    if (journal_syscall_trace && trace_t && trace_t->name[0] &&
+        strstr(trace_t->name, "systemd-journa") &&
         (num == 44 /* sendto */ || num == 46 /* sendmsg */) &&
         (int64_t)ret < 0) {
         klogprintf_logonly("journald-notify-fail: pid=%llu tid=%llu nr=%llu ret=%lld fd=%llu\n",
@@ -27248,7 +27302,8 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
             (unsigned long long)num, (long long)(int64_t)ret,
             (unsigned long long)a1);
     }
-    if (trace_t && trace_t->name[0] && strstr(trace_t->name, "systemd-journal") &&
+    if (journal_syscall_trace && trace_t && trace_t->name[0] &&
+        strstr(trace_t->name, "systemd-journa") &&
         (num == 44 /* sendto */ || num == 46 /* sendmsg */)) {
         static unsigned journald_send_budget = 32;
         if (journald_send_budget) {
@@ -27303,7 +27358,8 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
             }
         }
     }
-    if (trace_t && trace_t->name[0] && strstr(trace_t->name, "systemd-journal")) {
+    if (journal_syscall_trace && trace_t && trace_t->name[0] &&
+        strstr(trace_t->name, "systemd-journa")) {
         static unsigned journald_syscall_log_budget = 256;
         if (journald_syscall_log_budget) {
             journald_syscall_log_budget--;
@@ -27320,6 +27376,17 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
                     (unsigned long long)a1, (unsigned long long)a2,
                     (unsigned long long)a3);
             }
+        }
+        /* Retain sparse samples after initialization, without flooding klog
+         * when an event loop spins indefinitely. */
+        static unsigned journal_sample_seen, journal_sample_count;
+        journal_sample_seen++;
+        if (journal_sample_seen > 256 && (journal_sample_seen & 511u) == 0 &&
+            journal_sample_count < 128) {
+            journal_sample_count++;
+            klogprintf_logonly("journald-sample: nr=%llu ret=%lld a1=0x%llx a2=0x%llx a3=0x%llx\n",
+                (unsigned long long)num, (long long)(int64_t)ret,
+                (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3);
         }
     }
     if (trace_t && trace_t->name[0] && strstr(trace_t->name, "systemd-network") &&

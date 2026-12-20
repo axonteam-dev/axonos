@@ -86,13 +86,13 @@ def main():
     wrapper.chmod(0o755)
     boot = out / "iso/boot"
     (boot / "grub").mkdir(parents=True)
-    shutil.copyfile(args.kernel, boot / "axonos.elf")
+    shutil.copyfile(args.kernel, boot / "axon")
     (boot / "grub/grub.cfg").write_text(
         "set timeout=0\ninsmod all_video\nset gfxmode=1024x768x32\n"
         "set gfxpayload=keep\n"
         'menuentry "Debian installer backend compatibility test - no disk" {\n'
-        " multiboot2 /boot/axonos.elf axon.init=systemd\n"
-        " module2 /boot/initfs.sfs initfs\n}\n"
+        " linux /boot/axon axon.init=systemd\n"
+        " initrd /boot/initfs.sfs\n}\n"
     )
     subprocess.run(["mksquashfs", str(root), str(boot / "initfs.sfs"), "-noappend",
                     "-comp", "gzip", "-processors", "2", "-all-root", "-no-xattrs"],

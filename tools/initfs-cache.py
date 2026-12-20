@@ -13,17 +13,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PREPARATION_FILES = (
     "tools/build-glibc-iso.sh",
+    "tools/slim-live-rootfs.sh",
     "tools/initfs-cache.py",
-    "tools/prepare-xfce-services.sh",
-    "tools/prepare-xfce-assets.sh",
-    "tools/prepare-xfce-caches.sh",
-    "tools/prepare-xfce-desktop.py",
-    "tools/prepare-xfce-performance.py",
-    "tools/patch-xfce-xinitrc.py",
-    "tools/patch-fbdev-drv.py",
     "tools/axon-install-disk.sh",
     "tools/axon-install-tui.sh",
-    "tools/ax-xfce-check.sh",
+    "tools/axon-update-kernel.sh",
     "tools/autofs-test/install-module.py",
 )
 

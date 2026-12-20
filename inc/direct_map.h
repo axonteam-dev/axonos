@@ -36,5 +36,5 @@ int direct_map_publish(uint64_t *pml4, uint64_t entry);
 
 /* Experimental boot-time installation, before AP startup and task roots. */
 #if defined(AXON_EXPERIMENTAL_DIRECT_MAP) && AXON_EXPERIMENTAL_DIRECT_MAP
-int direct_map_boot_install(uint32_t magic, const void *info);
+int direct_map_boot_install(const void *linux_boot_params);
 #endif

@@ -248,7 +248,7 @@ void *mmio_map_framebuffer_wc(uint64_t pa, size_t len) {
 	   lines the display engine cannot see. This is the fix for real UEFI/GOP
 	   framebuffers in system RAM, where WB-without-clflush made rendering crawl.
 	   CRITICAL: never WRMSR here. Early boot calls this before the IDT exists
-	   (vbe_init_from_multiboot), and a WRMSR 0x277 that #GPs there is an instant
+	   (vbe_init_from_linux_bootparams), and a WRMSR 0x277 that #GPs there is an instant
 	   triple fault on real hardware. If IA32_PAT is not programmed yet, map WB
 	   and queue the PDE for upgrade by mmio_pat_apply_wc() once the MSR is set
 	   (in paging_init, after the IDT). Unsupported CPUs fall back to WB. */

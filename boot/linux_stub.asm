@@ -1,25 +1,3 @@
-section .multiboot2
-align 8
-mb2_start:
-        dd 0xe85250d6
-        dd 0
-        dd mb2_end - mb2_start
-        dd 0x100000000 - (0xe85250d6 + 0 + (mb2_end - mb2_start))
-
-        align 8
-        dw 0 ; framebuffer request tag (multiboot2)
-        dw 0 
-        dd 20
-        dd 0
-        dd 0
-        dd 0
-
-        align 8
-        dw 0
-        dw 0
-        dd 8
-mb2_end:
-
 section .bss
 align 16
 stack_bottom:
@@ -29,11 +7,8 @@ stack_bottom:
 stack_top:
 
 align 8
-global multiboot_magic_saved
-multiboot_magic_saved:
-        resq 1
-global multiboot_info_saved
-multiboot_info_saved:
+global linux_boot_params_saved
+linux_boot_params_saved:
         resq 1
 global legacy_vga_enabled
 legacy_vga_enabled:
@@ -70,18 +45,21 @@ _start:
         ; Set up our own stack first. Relying on loader's stack is fragile.
         mov esp, stack_top ; bootstrap stack: 128KiB
 
-        ; IMPORTANT: Save Multiboot2 registers BEFORE any calls.
-        ; print_vga/check_cpuid/etc may clobber AL/EBX -> magic becomes 0x36d76200 and info ptr breaks.
-        mov dword [multiboot_magic_saved], eax
-        mov dword [multiboot_magic_saved + 4], 0
-        mov dword [multiboot_info_saved], ebx
-        mov dword [multiboot_info_saved + 4], 0
-        call mb2_legacy_vga_allowed
-        mov [legacy_vga_enabled], eax
+        ; Linux x86 boot protocol enters with ESI pointing to boot_params.
+        mov dword [linux_boot_params_saved], esi
+        mov dword [linux_boot_params_saved + 4], 0
+        mov dword [legacy_vga_enabled], 1
+        cmp byte [esi + 0x0f], 0x70
+        je .no_legacy_vga
+        cmp dword [esi + 0x1c0], 0
+        jne .no_legacy_vga
+        jmp .vga_checked
+.no_legacy_vga:
+        mov dword [legacy_vga_enabled], 0
+.vga_checked:
 
-        ; Note (Linux head_64.S clear_bss analog): the stub has no BSS data of
-        ; its own that requires clearing — the multiboot vault above is written
-        ; explicitly and setup_page_tables() zeroes every page-table level by
+        ; Note (Linux head_64.S clear_bss analog): the boot parameters above are
+        ; saved explicitly and setup_page_tables() zeroes every page-table level by
         ; hand, so a wholesale clear_bss would only wipe the live stack.
         mov edi, initmsg
         call print_vga
@@ -324,77 +302,6 @@ print_vga: ; takes string in edi
 .done:
         ret
 
-; EAX = MB2 magic, EBX = 32-bit info address; returns EAX = 1 only
-; for a structurally complete MB2 list with no EFI information tags.
-; Unknown/malformed handoffs fail closed. The MB2 pointer itself must be
-; readable, as required by the loader contract.
-mb2_legacy_vga_allowed:
-        cmp eax, 0x36d76289
-        jne .no
-        test ebx, ebx
-        jz .no
-        test ebx, 7
-        jnz .no
-        cmp ebx, 0xfffffff7
-        ja .no
-        mov ecx, [ebx]
-        cmp ecx, 16
-        jb .no
-        cmp ecx, 0x200000
-        ja .no
-        test ecx, 7
-        jnz .no
-        cmp dword [ebx + 4], 0
-        jne .no
-        add ecx, ebx
-        jc .no
-        lea edx, [ebx + 8]
-.next:
-        mov eax, ecx
-        sub eax, edx
-        cmp eax, 8
-        jb .no
-        mov ebx, [edx]
-        mov eax, [edx + 4]
-        cmp eax, 8
-        jb .no
-        push ecx
-        sub ecx, edx
-        cmp eax, ecx
-        pop ecx
-        ja .no
-        test ebx, ebx
-        jz .end
-        ; EFI32/64 system tables, EFI memory map, boot-services and
-        ; EFI32/64 image handles (MB2 info types 11, 12, 17..20).
-        cmp ebx, 11
-        je .no
-        cmp ebx, 12
-        je .no
-        cmp ebx, 17
-        jb .advance
-        cmp ebx, 20
-        jbe .no
-.advance:
-        add eax, 7
-        jc .no
-        and eax, -8
-        add edx, eax
-        jc .no
-        cmp edx, ecx
-        jbe .next
-        jmp .no
-.end:
-        cmp eax, 8
-        jne .no
-        add edx, 8
-        cmp edx, ecx
-        jne .no
-        mov eax, 1
-        ret
-.no:
-        xor eax, eax
-        ret
 section .rodata
 
 error1_msg: db "Error loading kernel: no cpuid support.", 0
@@ -469,8 +376,7 @@ long_mode_start:
 	; -------------------------------
 	
 	cli
-        mov rdi, qword [rel multiboot_magic_saved]
-        mov rsi, qword [rel multiboot_info_saved]
+        mov rdi, qword [rel linux_boot_params_saved]
         call decompress_kernel
 
         cli

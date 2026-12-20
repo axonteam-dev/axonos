@@ -58,9 +58,8 @@ static uint8_t procfs_boot_id[16];
 static int procfs_boot_id_ready;
 
 /*
- * Real boot command line (Multiboot2 tag type 1), captured by
- * core/entry/init.c before PID 1 is started. Written once during boot and
- * only read afterwards, so a plain copy is enough here.
+ * Linux boot command line, captured by core/entry/init.c before PID 1 starts.
+ * Written once during boot and only read afterwards, so a plain copy is enough.
  */
 #define PROCFS_CMDLINE_MAX 1024
 static char g_kernel_cmdline[PROCFS_CMDLINE_MAX];
@@ -173,7 +172,7 @@ static int procfs_build_root_dir(struct procfs_handle *h) {
     size_t len = 0, cap = 0;
     static const char *top[] = {
         "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems",
-        "stat", "partitions", "cmdline", "sys", "bus", "tty", "ttydebug", "net", "scsi",
+        "stat", "partitions", "devices", "cmdline", "sys", "bus", "tty", "ttydebug", "net", "scsi",
         "keys", "mountinfo", "modules", "fb"
     };
     for (size_t ti = 0; ti < sizeof(top) / sizeof(top[0]); ti++) {
@@ -952,6 +951,61 @@ static ssize_t procfs_show_partitions(char *buf, size_t size, void *priv) {
 	return (ssize_t)w;
 }
 
+static ssize_t procfs_show_devices(char *buf, size_t size, void *priv)
+{
+	int has_sd = 0, has_sr = 0, has_nvme = 0;
+	size_t written = 0;
+	int count;
+
+	(void)priv;
+	if (!buf || size == 0)
+		return 0;
+
+	count = devfs_block_count();
+	for (int i = 0; i < count; i++) {
+		char name[64];
+		if (devfs_block_get(i, name, sizeof(name), NULL, NULL) != 0)
+			continue;
+		if (name[0] == 's' && name[1] == 'd' &&
+		    name[2] >= 'a' && name[2] <= 'z')
+			has_sd = 1;
+		else if (name[0] == 's' && name[1] == 'r' &&
+			 name[2] >= '0' && name[2] <= '9')
+			has_sr = 1;
+		else if (strncmp(name, "nvme", 4) == 0)
+			has_nvme = 1;
+	}
+
+	int n = snprintf(buf, size, "Character devices:\n\nBlock devices:\n");
+	if (n < 0)
+		return -1;
+	written = (size_t)n < size ? (size_t)n : size;
+	if (written == size)
+		return (ssize_t)written;
+
+	const struct {
+		int present;
+		unsigned major;
+		const char *name;
+	} block_devices[] = {
+		{ has_sd, DISK_MAJOR_SD, "sd" },
+		{ has_sr, DISK_MAJOR_SR, "sr" },
+		{ has_nvme, 259, "nvme" }
+	};
+	for (size_t i = 0; i < sizeof(block_devices) / sizeof(block_devices[0]); i++) {
+		if (!block_devices[i].present)
+			continue;
+		n = snprintf(buf + written, size - written, "%4u %s\n",
+			     block_devices[i].major, block_devices[i].name);
+		if (n < 0)
+			return -1;
+		if ((size_t)n >= size - written)
+			return (ssize_t)size;
+		written += (size_t)n;
+	}
+	return (ssize_t)written;
+}
+
 /* Map internal driver names to Linux /proc/mounts fstype strings. */
 static const char *procfs_mount_fstype(const char *drv_name, int is_root) {
     if (is_root)
@@ -998,8 +1052,9 @@ static ssize_t procfs_show_mounts(char *buf, size_t size, void *priv) {
          */
         const char *src = source[0] ? source : fstype;
         int wr = snprintf(buf + w, (w < size) ? (size - w) : 0,
-                          "%s %s %s rw,relatime 0 0\n",
-                          src, mpath, fstype);
+                          "%s %s %s %s,relatime 0 0\n",
+                          src, mpath, fstype,
+                          fs_mount_is_readonly(mpath) ? "ro" : "rw");
         if (wr < 0) break;
         w += (size_t)wr;
         if (w >= size) { w = size; break; }
@@ -1037,8 +1092,10 @@ static ssize_t procfs_show_mountinfo(char *buf, size_t size, void *priv) {
         int id = i + 1;
         int parent_id = 1;
         int wr = snprintf(buf + w, (w < size) ? (size - w) : 0,
-                          "%d %d 0:0 / %s rw,relatime shared:1 - %s %s rw,relatime\n",
-                          id, parent_id, mpath, fstype, source[0] ? source : fstype);
+                          "%d %d 0:0 / %s %s,relatime shared:1 - %s %s rw,relatime\n",
+                          id, parent_id, mpath,
+                          fs_mount_is_readonly(mpath) ? "ro" : "rw",
+                          fstype, source[0] ? source : fstype);
         if (wr < 0) break;
         w += (size_t)wr;
         if (w >= size) { w = size; break; }
@@ -1342,6 +1399,7 @@ static ssize_t procfs_generate_plain(int file_id, char *buf, size_t cap) {
 	if (file_id == 11) return procfs_show_uptime(buf, cap, NULL);
 	if (file_id == 12) return procfs_show_cpuinfo(buf, cap, NULL);
 	if (file_id == 13) return procfs_show_partitions(buf, cap, NULL);
+	if (file_id == 64) return procfs_show_devices(buf, cap, NULL);
 	if (file_id == 14) return procfs_show_loadavg(buf, cap, NULL);
 	if (file_id == 15) return procfs_show_kernel_stat(buf, cap, NULL);
 	if (file_id == 16) return procfs_show_mounts(buf, cap, NULL);
@@ -1563,6 +1621,16 @@ static int procfs_open(const char *path, struct fs_file **out_file) {
 		if (first_len == 10 && strncmp(p, "partitions", 10) == 0) {
 			h->kind = 7;
 			h->file_id = 13;
+			f->type = FS_TYPE_REG;
+			f->size = 0;
+			f->driver_private = h;
+			procfs_fill_kind7_cache(h, f);
+			*out_file = f;
+			return 0;
+		}
+		if (first_len == 7 && strncmp(p, "devices", 7) == 0) {
+			h->kind = 7;
+			h->file_id = 64;
 			f->type = FS_TYPE_REG;
 			f->size = 0;
 			f->driver_private = h;

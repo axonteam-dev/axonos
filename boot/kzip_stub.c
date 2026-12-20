@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <bootmem.h>
+#include <bootparam.h>
 
 extern const unsigned char _binary_build_payload_lz4_start[];
 extern const unsigned char _binary_build_payload_lz4_end[];
@@ -40,21 +41,15 @@ enum {
         LZ4F_MAGIC = 0x184D2204u
 };
 
-enum {
-        MB2_COPY_MAX  = 2u * 1024u * 1024u
-};
-
-/* GRUB reserves ELF PT_LOAD p_memsz, including this BSS buffer. A fixed copy
- * at 16MiB is NOT reserved: a large initfs loaded near 1MiB crosses that
- * address. Copying MB2 there before parking initfs corrupts its compressed
- * blocks, even though the archive still starts with valid SquashFS magic. */
-static uint8_t mb2_copy[MB2_COPY_MAX] __attribute__((aligned(4096)));
+static uint8_t linux_boot_params_copy[LINUX_BOOTPARAM_MIN_SIZE]
+        __attribute__((aligned(4096)));
+static char linux_cmdline_copy[2048] __attribute__((aligned(16)));
+static struct bootmem linux_boot_map;
 
 /*
  * Scratch for LZ4 output. Keep this window SMALL: a 128MiB arena at 0x05000000
- * used to overwrite Multiboot modules that GRUB parked in the same range, so
- * the later initfs relocate copied ELF/.text garbage instead of SquashFS/cpio
- * (classic "ramdisk head c8 08 00 48…" / "cpio magic not found").
+ * used to overwrite the initrd loaded by GRUB in the same range, so the later
+ * initfs relocation copied ELF/.text garbage instead of SquashFS/cpio.
  * Payload ELF is ~2MiB; 16MiB is plenty.
  */
 #define KZIP_DECOMP_PHYS 0x05000000u
@@ -112,111 +107,115 @@ static int looks_cpio_newc(const uint8_t *p, size_t n) {
 /* Exclude firmware reservations, framebuffer, other modules, copied tags and
  * the live decompressor. The selected module may overlap its destination:
  * memmove handles that case and its old interval can be reused. */
-static int kzip_find_initfs_park(const uint8_t *mb, uint32_t module_offset,
-                                 uint64_t size, uint64_t stub_end,
-                                 uint64_t *park) {
-        static struct bootmem map;
-        if (stub_end < 0x08000000ULL ||
-            bootmem_from_multiboot_except_module(&map, 0x36d76289u, mb,
-                                                 0x100000000ULL,
-                                                 module_offset) != 0 ||
-            bootmem_reserve(&map, 0, stub_end) != 0)
-                return -1;
-        return bootmem_find_topdown(&map, size, 0x200000ULL, 0x10000000ULL,
-                                    0x100000000ULL, 0x1000000ULL, park);
+static void wr32(uint8_t *p, uint32_t value)
+{
+        for (unsigned i = 0; i < 4; i++)
+                p[i] = (uint8_t)(value >> (i * 8));
 }
 
-/*
- * Find module cmdline matching "initfs", verify SquashFS/cpio magic, and park
- * the blob under top-of-RAM before LZ4/ELF load can scribble over GRUB's
- * module range. Patch the Multiboot2 module tag in-place (on the preserved
- * MB2 copy) so the payload kernel sees the new physical address.
- */
-static void salvage_initfs_module(uint8_t *mb) {
-        if (!mb) return;
-        uint32_t total_size = rd32(mb);
-        if (total_size < 16u || total_size > MB2_COPY_MAX) return;
+static void reserve_live_range(uint64_t start, uint64_t size)
+{
+        if (!size)
+                return;
+        if (size > UINT64_MAX - start ||
+            bootmem_reserve(&linux_boot_map, start, start + size) != 0)
+                panic_msg("KZIP: invalid live boot range");
+}
 
-        uint32_t off = 8;
-        while (off + 16u <= total_size) {
-                uint32_t tag_type = rd32(mb + off);
-                uint32_t tag_size = rd32(mb + off + 4);
-                if (tag_size < 8u) break;
-                if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size) break;
-                if (tag_type == 0u) break;
+static uint64_t preserve_linux_bootparams(uint64_t phys)
+{
+        const uint8_t *source = (const uint8_t *)(uintptr_t)phys;
+        uint8_t *params = linux_boot_params_copy;
+        uint32_t cmdline_phys;
+        size_t cmdline_len = 0;
+        uint64_t rd_start, rd_size, rd_end, park;
+        uint64_t fb_start = 0, fb_size = 0;
+        uint32_t efi_map, efi_map_size;
 
-                if (tag_type == 3u && tag_size >= 16u) {
-                        uint32_t ms = rd32(mb + off + 8);
-                        uint32_t me = rd32(mb + off + 12);
-                        if (me <= ms) {
-                                off += (tag_size + 7u) & ~7u;
-                                continue;
-                        }
-                        const char *name = (const char *)(mb + off + 16);
-                        size_t name_max = (size_t)tag_size - 16u;
-                        int match = 0;
-                        /* Accept "initfs" as the first cmdline token / basename. */
-                        {
-                                size_t i = 0;
-                                while (i < name_max && (name[i] == ' ' || name[i] == '\t')) i++;
-                                if (i + 6 <= name_max &&
-                                    name[i] == 'i' && name[i + 1] == 'n' && name[i + 2] == 'i' &&
-                                    name[i + 3] == 't' && name[i + 4] == 'f' && name[i + 5] == 's' &&
-                                    (i + 6 >= name_max || name[i + 6] == '\0' || name[i + 6] == ' ' ||
-                                     name[i + 6] == '.' || name[i + 6] == '-'))
-                                        match = 1;
-                        }
-                        if (!match) {
-                                off += (tag_size + 7u) & ~7u;
-                                continue;
-                        }
+        if (!phys || phys > 0xfffff000ULL)
+                panic_msg("KZIP: invalid Linux boot_params");
+        memcpy_local(params, source, LINUX_BOOTPARAM_MIN_SIZE);
+        if (rd32(params + LINUX_BOOTPARAM_OFF_HDR_MAGIC) != LINUX_BOOTPARAM_HEADER_MAGIC)
+                panic_msg("KZIP: Linux boot_params has no HdrS");
+        if (rd32(params + LINUX_BOOTPARAM_OFF_EXT_CMDLINE) != 0 ||
+            rd64(params + 0x250) != 0)
+                panic_msg("KZIP: unsupported extended cmdline/setup_data");
 
-                        uint64_t sz = (uint64_t)me - (uint64_t)ms;
-                        const uint8_t *src = (const uint8_t *)(uintptr_t)ms;
-                        if (sz < 4)
-                                panic_msg("KZIP: initfs too small");
-                        boot_line("KZIP: initfs module @");
-                        boot_hex32(ms);
-                        boot_line(" size=");
-                        boot_hex32((uint32_t)sz);
-                        boot_line(" head=");
-                        boot_hex32(rd32(src));
-                        boot_line("\n");
+        cmdline_phys = rd32(params + LINUX_BOOTPARAM_OFF_CMDLINE);
+        if (!cmdline_phys || cmdline_phys > 0xfffff800u)
+                panic_msg("KZIP: invalid Linux command line pointer");
+        const char *cmdline = (const char *)(uintptr_t)cmdline_phys;
+        while (cmdline_len < sizeof(linux_cmdline_copy) - 1 && cmdline[cmdline_len])
+                cmdline_len++;
+        if (cmdline_len == sizeof(linux_cmdline_copy) - 1)
+                panic_msg("KZIP: Linux command line is too long");
+        memcpy_local(linux_cmdline_copy, cmdline, cmdline_len + 1);
+        wr32(params + LINUX_BOOTPARAM_OFF_CMDLINE,
+             (uint32_t)(uintptr_t)linux_cmdline_copy);
 
-                        if (!looks_hsqs(src, (size_t)sz) && !looks_cpio_newc(src, (size_t)sz)) {
-                                boot_line("KZIP: BAD initfs magic at GRUB address\n");
-                                panic_msg("KZIP: initfs magic missing");
-                        }
+        rd_start = (uint64_t)rd32(params + LINUX_BOOTPARAM_OFF_RAMDISK_IMG) |
+                   ((uint64_t)rd32(params + LINUX_BOOTPARAM_OFF_EXT_RD_IMG) << 32);
+        rd_size = (uint64_t)rd32(params + LINUX_BOOTPARAM_OFF_RAMDISK_SZ) |
+                  ((uint64_t)rd32(params + LINUX_BOOTPARAM_OFF_EXT_RD_SZ) << 32);
+        if (!rd_start || !rd_size || rd_size > AXON_INITRD_SIZE_MAX ||
+            rd_size > UINT64_MAX - rd_start)
+                panic_msg("KZIP: invalid Linux initrd range");
+        rd_end = rd_start + rd_size;
+        if (rd_end > 0x100000000ULL)
+                panic_msg("KZIP: initrd exceeds the identity map");
 
-                        uint64_t park;
-                        if (kzip_find_initfs_park(mb, off, sz,
-                                                  (uint64_t)(uintptr_t)_end,
-                                                  &park) != 0)
-                                panic_msg("KZIP: no safe initfs parking range");
-                        if ((uint64_t)ms != park) {
-                                boot_line("KZIP: parking initfs -> ");
-                                boot_hex32((uint32_t)park);
-                                boot_line("\n");
-                                memmove_local((void *)(uintptr_t)park, src, (size_t)sz);
-                                uint32_t nms = (uint32_t)park;
-                                uint32_t nme = (uint32_t)(park + sz);
-                                mb[off + 8] = (uint8_t)(nms);
-                                mb[off + 9] = (uint8_t)(nms >> 8);
-                                mb[off + 10] = (uint8_t)(nms >> 16);
-                                mb[off + 11] = (uint8_t)(nms >> 24);
-                                mb[off + 12] = (uint8_t)(nme);
-                                mb[off + 13] = (uint8_t)(nme >> 8);
-                                mb[off + 14] = (uint8_t)(nme >> 16);
-                                mb[off + 15] = (uint8_t)(nme >> 24);
-                                src = (const uint8_t *)(uintptr_t)park;
-                        }
-                        if (!looks_hsqs(src, 4) && !looks_cpio_newc(src, 6))
-                                panic_msg("KZIP: initfs corrupt after park");
-                        boot_line("KZIP: initfs OK\n");
-                        return;
-                }
-                off += (tag_size + 7u) & ~7u;
+        if (bootmem_from_linux_e820(&linux_boot_map, params, sizeof(linux_boot_params_copy),
+                                    0x100000000ULL) != 0 ||
+            bootmem_reserve(&linux_boot_map, 0, (uintptr_t)_end) != 0 ||
+            !bootmem_is_free(&linux_boot_map, rd_start, rd_end))
+                panic_msg("KZIP: invalid Linux E820/initrd map");
+        reserve_live_range(phys, LINUX_BOOTPARAM_MIN_SIZE);
+        reserve_live_range(cmdline_phys, cmdline_len + 1);
+        reserve_live_range(rd_start, rd_size);
+
+        efi_map = rd32(params + 0x1d0);
+        efi_map_size = rd32(params + 0x1d4);
+        if (efi_map_size) {
+                if (!efi_map || efi_map_size > 0x100000u)
+                        panic_msg("KZIP: invalid EFI memory map");
+                reserve_live_range(efi_map, efi_map_size);
         }
+        if (params[0x0f] == 0x70) {
+                fb_start = rd32(params + 0x18);
+                if (rd32(params + 0x36) & 2u)
+                        fb_start |= (uint64_t)rd32(params + 0x3a) << 32;
+                fb_size = rd32(params + 0x1c);
+                if (!fb_size)
+                        fb_size = (uint64_t)rd32(params + 0x24) * rd32(params + 0x14);
+                if (!fb_start || !fb_size || fb_size > UINT64_MAX - fb_start)
+                        panic_msg("KZIP: invalid Linux framebuffer range");
+                reserve_live_range(fb_start, fb_size);
+        } else {
+                reserve_live_range(0xb8000, 4000);
+        }
+
+        if (bootmem_find_topdown(&linux_boot_map, rd_size, 0x200000ULL,
+                                 0x10000000ULL, 0x100000000ULL,
+                                 0x1000000ULL, &park) != 0 ||
+            park > UINT32_MAX || rd_size > 0x100000000ULL - park ||
+            (fb_size && park < fb_start + fb_size && fb_start < park + rd_size))
+                panic_msg("KZIP: no safe Linux initrd parking range");
+        if (park != rd_start) {
+                boot_line("KZIP: parking Linux initrd -> ");
+                boot_hex32((uint32_t)park);
+                boot_line("\n");
+                memmove_local((void *)(uintptr_t)park, (const void *)(uintptr_t)rd_start,
+                              (size_t)rd_size);
+                rd_start = park;
+                wr32(params + LINUX_BOOTPARAM_OFF_RAMDISK_IMG, (uint32_t)rd_start);
+                wr32(params + LINUX_BOOTPARAM_OFF_EXT_RD_IMG, (uint32_t)(rd_start >> 32));
+        }
+        const uint8_t *initrd = (const uint8_t *)(uintptr_t)rd_start;
+        if (!looks_hsqs(initrd, (size_t)rd_size) &&
+            !looks_cpio_newc(initrd, (size_t)rd_size))
+                panic_msg("KZIP: Linux initrd magic missing");
+        boot_line("KZIP: Linux initrd ready\n");
+        return (uint64_t)(uintptr_t)params;
 }
 
 enum {
@@ -369,21 +368,6 @@ static uint64_t rd64(const uint8_t *p) {
         uint64_t lo = rd32(p);
         uint64_t hi = rd32(p + 4);
         return lo | (hi << 32);
-}
-
-/* The payload is loaded at low addresses (around 1 MiB) and can overwrite
-   the original Multiboot2 info block placed by GRUB in low memory.
-   Preserve MB2 info before ELF loading and pass relocated pointer onward. */
-static uint64_t preserve_multiboot_info(uint64_t multiboot_info) {
-        if (multiboot_info == 0) return 0;
-        const uint8_t *src = (const uint8_t *)(uintptr_t)multiboot_info;
-        uint32_t total_size = rd32(src);
-        if (total_size < 16 || total_size > MB2_COPY_MAX) {
-                return multiboot_info;
-        }
-        uint8_t *dst = mb2_copy;
-        memmove_local(dst, src, (size_t)total_size);
-        return (uint64_t)(uintptr_t)dst;
 }
 
 static int lz4_raw_decompress_block(const uint8_t *src, size_t src_len,
@@ -553,13 +537,12 @@ static void load_elf_image(const uint8_t *img, size_t img_len, uint64_t *entry_o
 /*
  * decompress_kernel() — the AxonOS analog of Linux's compressed kernel stage
  * (arch/x86/boot/compressed/head_64.S + misc.c):
- *   - preserve+relocate the boot info (Linux copy_bootdata),
- *   - park the initramfs under top-of-RAM before the ELF load can clobber it,
+ *   - preserve Linux boot_params and park its initrd under top-of-RAM,
  *   - decompress the payload LZ4 image (decompress_kernel / in-place),
  *   - load the ET_EXEC segments and zero BSS (Linux __startup_64 clear_bss),
- *   - jump to the real kernel entry (start_kernel) with boot info in RDI/RSI.
+ *   - jump to the real kernel entry (start_kernel) with boot_params in RDI.
  */
-void decompress_kernel(uint64_t multiboot_magic, uint64_t multiboot_info) {
+void decompress_kernel(uint64_t linux_boot_params_phys) {
         const uint8_t *payload_lz4 = _binary_build_payload_lz4_start;
         size_t payload_lz4_len = (size_t)(_binary_build_payload_lz4_end - _binary_build_payload_lz4_start);
 
@@ -567,13 +550,9 @@ void decompress_kernel(uint64_t multiboot_magic, uint64_t multiboot_info) {
         const size_t decomp_cap = (size_t)KZIP_DECOMP_CAP;
         size_t decomp_len = 0;
         uint64_t entry = 0;
-        uint64_t preserved_multiboot_info = preserve_multiboot_info(multiboot_info);
+        uint64_t preserved_boot_params = preserve_linux_bootparams(linux_boot_params_phys);
 
         if (legacy_vga_enabled) vga_cursor_init();
-
-        /* Relocate/verify initfs BEFORE LZ4+ELF — payload load at 0x100000 must
-         * not leave us reading kernel .text as a fake ramdisk head. */
-        salvage_initfs_module((uint8_t *)(uintptr_t)preserved_multiboot_info);
 
         if (payload_lz4_len == 0) panic_msg("KZIP: empty payload");
         if (rd32(payload_lz4) == LZ4F_MAGIC) {
@@ -599,7 +578,7 @@ void decompress_kernel(uint64_t multiboot_magic, uint64_t multiboot_info) {
         if (entry == 0) panic_msg("KZIP: bad entry!");
 
         boot_line("Jumping to kernel entry... ok\n");
-        ((void (*)(uint64_t, uint64_t, uint64_t))(uintptr_t)entry)(
-                multiboot_magic, preserved_multiboot_info, (uint64_t)(uintptr_t)_end);
+        ((void (*)(uint64_t, uint64_t))(uintptr_t)entry)(
+                preserved_boot_params, (uint64_t)(uintptr_t)_end);
         panic_msg("KZIP: payload returned.");
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify overlapping disk operations fail closed and release the guard."""
+"""Verify overlapping disk operations are serialized and release the guard."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,6 +17,7 @@ program = r'''
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 static int entered, finish;
+static int queued_started, second_done;
 
 void klogprintf(const char *fmt, ...) { (void)fmt; }
 static int read_blocked(int id, uint32_t lba, void *buf, uint32_t count) {
@@ -63,8 +64,16 @@ static void *reader(void *arg) {
     assert(disk_read_sectors(0, 0, NULL, 1) == -7);
     return NULL;
 }
+static void *queued_reader(void *arg) {
+    (void)arg;
+    unsigned char scratch[512];
+    __atomic_store_n(&queued_started, 1, __ATOMIC_RELEASE);
+    assert(disk_read_sectors(1, 0, scratch, 1) == 0);
+    __atomic_store_n(&second_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
 int main(void) {
-    pthread_t t;
+    pthread_t t, queued;
     assert(disk_register(&ops) == 0);
     assert(disk_register(&ops2) == 1);
     unsigned char scratch[512], update[3] = {1, 2, 3};
@@ -72,15 +81,16 @@ int main(void) {
     pthread_mutex_lock(&mutex);
     while (!entered) pthread_cond_wait(&cond, &mutex);
     pthread_mutex_unlock(&mutex);
-    assert(disk_write_sectors(0, 0, NULL, 1) == -1);
-    assert(disk_update_sectors(1, 0, scratch, 1, 17, update, sizeof(update)) == -1);
-    assert(disk_flush(1) == DISK_ERR_BUSY);
-    assert(flush_count == 0);
+    assert(pthread_create(&queued, NULL, queued_reader, NULL) == 0);
+    while (!__atomic_load_n(&queued_started, __ATOMIC_ACQUIRE)) { }
+    assert(!__atomic_load_n(&second_done, __ATOMIC_ACQUIRE));
     pthread_mutex_lock(&mutex);
     finish = 1;
     pthread_cond_signal(&cond);
     pthread_mutex_unlock(&mutex);
     assert(pthread_join(t, NULL) == 0);
+    assert(pthread_join(queued, NULL) == 0);
+    assert(__atomic_load_n(&second_done, __ATOMIC_ACQUIRE));
     assert(disk_write_sectors(0, 0, NULL, 1) == 0);
     assert(disk_flush(0) == DISK_ERR_UNSUPPORTED);
     assert(disk_flush(1) == 0);

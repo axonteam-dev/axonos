@@ -13,7 +13,7 @@ int procfs_fill_stat(struct fs_file *file, struct stat *st);
 /*
  * /proc/cmdline must expose the command line the firmware/bootloader actually
  * handed us (systemd reads it to resolve TERM and init selection). Captured
- * once from Multiboot2 in core/entry/init.c.
+ * once from Linux boot_params in core/entry/init.c.
  */
 void procfs_set_kernel_cmdline(const char *cmdline, size_t len);
 
@@ -33,4 +33,3 @@ ssize_t procfs_net_store_dhcp(const char *buf, size_t size);
 
 /* /proc/keys (keyring listing). */
 ssize_t procfs_show_keys(char *buf, size_t size);
-

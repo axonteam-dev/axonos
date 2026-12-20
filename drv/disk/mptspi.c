@@ -71,6 +71,7 @@
 
 #define MPI_IOCSTATUS_SUCCESS   0x0000u
 #define MPI_IOCSTATUS_BUSY      0x0002u
+#define MPI_IOCSTATUS_MASK      0x7fffu
 #define MPI_VERSION             0x0105u
 #define MPI_HEADER_VERSION      0x0000u
 
@@ -184,6 +185,27 @@ typedef struct mpt_scsi_io_req {
 	uint32_t DataLength;
 	uint32_t SenseBufferLowAddr;
 } __attribute__((packed)) mpt_scsi_io_req_t;
+
+typedef struct mpt_scsi_io_reply {
+	uint8_t TargetID;
+	uint8_t Bus;
+	uint8_t MsgLength;
+	uint8_t Function;
+	uint8_t CDBLength;
+	uint8_t SenseBufferLength;
+	uint8_t MsgFlags;
+	uint8_t Reserved;
+	uint32_t MessageContext;
+	uint8_t SCSIStatus;
+	uint8_t SCSIState;
+	uint16_t IOCStatus;
+	uint32_t IOCLogInfo;
+	uint32_t TransferCount;
+	uint32_t SenseCount;
+	uint32_t ResponseInfo;
+	uint16_t TaskTag;
+	uint16_t Reserved1;
+} __attribute__((packed)) mpt_scsi_io_reply_t;
 
 typedef struct mpt_sge32 {
 	uint32_t FlagsLength;
@@ -481,6 +503,8 @@ static int mpt_port_enable(mpt_hba_t *h) {
 
 static void mpt_post_reply_frames(mpt_hba_t *h) {
 	uint16_t i;
+	/* Flush CPU-written frames before the IOC starts DMA into this pool. */
+	mpt_dma_sync(h->reply_pool, (size_t)h->reply_sz * h->reply_depth);
 	for (i = 0; i < h->reply_depth; i++) {
 		uint32_t pa = h->reply_pool_pa + (uint32_t)i * (uint32_t)h->reply_sz;
 		mpt_writel(h, MPT_REG_REP_Q, pa);
@@ -496,9 +520,84 @@ static int mpt_wait_reply(mpt_hba_t *h, uint32_t expect_ctx) {
 			if (resp == expect_ctx)
 				return 0;
 			if (resp & 0x80000000u) {
-				/* Address of reply frame — repost that frame */
-				mpt_writel(h, MPT_REG_REP_Q, resp & 0x7fffffffu);
-				return -1;
+				/* MPI address replies encode the DMA address shifted right by one. */
+				uint32_t reply_pa = (resp & 0x7fffffffu) << 1;
+				uint32_t pool_bytes = (uint32_t)h->reply_sz * h->reply_depth;
+				uint32_t offset;
+				mpt_scsi_io_reply_t *reply;
+				uint16_t ioc_status;
+				uint32_t transfer_count;
+				int result;
+
+				if (reply_pa < h->reply_pool_pa ||
+				    reply_pa - h->reply_pool_pa > pool_bytes ||
+				    pool_bytes - (reply_pa - h->reply_pool_pa) < sizeof(*reply) ||
+				    h->reply_sz < sizeof(*reply)) {
+					h->queue_failed = 1;
+					klogprintf("mptspi: invalid reply frame raw=0x%x decoded=0x%x "
+					           "pool=0x%x..0x%x size=%u depth=%u stride=%u\n",
+					           (unsigned)resp, (unsigned)reply_pa,
+					           (unsigned)h->reply_pool_pa,
+					           (unsigned)(h->reply_pool_pa + pool_bytes),
+					           (unsigned)pool_bytes, (unsigned)h->reply_depth,
+					           (unsigned)h->reply_sz);
+					return -2;
+				}
+				offset = reply_pa - h->reply_pool_pa;
+				if (offset % h->reply_sz != 0) {
+					h->queue_failed = 1;
+					klogprintf("mptspi: unaligned reply frame address=0x%x\n",
+					           (unsigned)reply_pa);
+					return -2;
+				}
+
+				reply = (mpt_scsi_io_reply_t *)(h->reply_pool + offset);
+				mpt_dma_sync(reply, sizeof(*reply));
+				if (reply->MessageContext != expect_ctx) {
+					h->queue_failed = 1;
+					klogprintf("mptspi: reply context mismatch got=0x%x expected=0x%x\n",
+					           (unsigned)reply->MessageContext, (unsigned)expect_ctx);
+					/* Writing the decoded address returns this frame to the IOC. */
+					mpt_writel(h, MPT_REG_REP_Q, reply_pa);
+					return -2;
+				}
+
+				ioc_status = reply->IOCStatus & MPI_IOCSTATUS_MASK;
+				transfer_count = reply->TransferCount;
+				result = ioc_status == MPI_IOCSTATUS_SUCCESS &&
+				         reply->SCSIStatus == 0 ? 0 : -1;
+				if (result == 0 && transfer_count != h->req->scsi_io.DataLength)
+					result = -1;
+				if (result != 0) {
+					uint8_t sense_key = 0, asc = 0, ascq = 0;
+					mpt_dma_sync(h->sense, 18);
+					if (reply->SenseCount >= 14) {
+						if ((h->sense[0] & 0x7f) == 0x70 ||
+						    (h->sense[0] & 0x7f) == 0x71) {
+							sense_key = h->sense[2] & 0x0f;
+							asc = h->sense[12];
+							ascq = h->sense[13];
+						} else if ((h->sense[0] & 0x7f) == 0x72 ||
+						           (h->sense[0] & 0x7f) == 0x73) {
+							sense_key = h->sense[1] & 0x0f;
+							asc = h->sense[2];
+							ascq = h->sense[3];
+						}
+					}
+					klogprintf("mptspi: SCSI completion failed target=%u opcode=0x%x "
+					           "ioc=0x%x scsi=0x%x transfer=%u/%u "
+					           "sense=%x/%x/%x log=0x%x\n",
+					           (unsigned)h->req->scsi_io.TargetID,
+					           (unsigned)h->req->scsi_io.CDB[0],
+					           (unsigned)ioc_status, (unsigned)reply->SCSIStatus,
+					           (unsigned)transfer_count,
+					           (unsigned)h->req->scsi_io.DataLength,
+					           (unsigned)sense_key,
+					           (unsigned)asc, (unsigned)ascq,
+					           (unsigned)reply->IOCLogInfo);
+				}
+				mpt_writel(h, MPT_REG_REP_Q, reply_pa);
+				return result;
 			}
 			/* No other request should be outstanding. */
 			return -2;
@@ -536,7 +635,7 @@ static int mpt_execute(void *priv, const uint8_t *cdb, size_t cdb_len,
 	h->req->scsi_io.TargetID = t->target;
 	h->req->scsi_io.Bus = 0;
 	h->req->scsi_io.Function = MPT_FUNC_SCSI_IO;
-	h->req->scsi_io.CDBLength = 16;
+	h->req->scsi_io.CDBLength = (uint8_t)cdb_len;
 	h->req->scsi_io.SenseBufferLength = 18;
 	h->req->scsi_io.MessageContext = ctx;
 	h->req->scsi_io.LUN[1] = t->lun;
@@ -651,6 +750,9 @@ static int mpt_bringup(mpt_hba_t *h) {
 	h->sense_pa = (uint32_t)sense_pa;
 	h->req_pa = (uint32_t)req_pa;
 	h->bounce_pa = (uint32_t)bounce_pa;
+	klogprintf("mptspi: DMA reply pool=0x%x bytes=%u frame=%u depth=%u\n",
+	           (unsigned)h->reply_pool_pa, (unsigned)pool_sz,
+	           (unsigned)h->reply_sz, (unsigned)h->reply_depth);
 
 	if (mpt_send_ioc_init(h) != 0)
 		return -1;

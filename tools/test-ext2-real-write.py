@@ -36,6 +36,9 @@ struct fs_driver_ops {
     void (*release)(struct fs_file *);
     int (*chmod)(const char *, mode_t);
     int (*link)(const char *, const char *);
+    int (*rename)(const char *, const char *);
+    int (*unlink)(const char *);
+    int (*sync)(struct fs_file *);
 };
 struct fs_driver { struct fs_driver_ops *ops; void *driver_data; };
 typedef struct { uint32_t euid, egid; } thread_t;
@@ -57,6 +60,7 @@ static int disk_write_sectors(int id, uint32_t lba, const void *in, uint32_t n) 
     if (off + len > disk_size) return -1;
     memcpy(disk + off, in, len); return 0;
 }
+static int disk_flush(int id) { (void)id; return 0; }
 static int fs_get_matching_mount_prefix(const char *p, char *out, size_t n) {
     (void)p; if (n < 2) return -1; strcpy(out, "/"); return 0;
 }
@@ -64,6 +68,7 @@ static int fs_register_driver(struct fs_driver *d) { (void)d; return 0; }
 static int fs_unregister_driver(struct fs_driver *d) { (void)d; return 0; }
 static void *kmalloc(size_t n) { return malloc(n); }
 static void kfree(void *p) { free(p); }
+int ext2_ftruncate(struct fs_file *file, off_t length);
 #define klogprintf(...) ((void)0)
 ''' + source + r'''
 int main(int argc, char **argv) {
@@ -75,6 +80,7 @@ int main(int argc, char **argv) {
     disk_size = (size_t)len; disk = malloc(disk_size); assert(disk);
     assert(fread(disk, 1, disk_size, f) == disk_size); fclose(f);
     assert(ext2_register() == 0);
+    assert(ext2_get_driver()->ops->rename && ext2_get_driver()->ops->unlink);
     int memory_mount = argv[2][0] == 'm';
     assert((memory_mount ? ext2_mount_from_memory(disk, disk_size) :
             ext2_probe_and_mount_geom(0, 0, (uint32_t)(disk_size / 512))) == 0);
@@ -84,6 +90,7 @@ int main(int argc, char **argv) {
     assert(ext2_create("/axon-test", &duplicate) != 0 && !duplicate);
     assert(ext2_mkdir("/axon-test") == -4);
     assert(ext2_write(file, "hello ext2\n", 11, 0) == 11);
+    assert(ext2_sync(file) == 0);
     assert(ext2_chmod("/axon-test", 0750) == 0);
     {
         struct stat st;
@@ -105,6 +112,24 @@ int main(int argc, char **argv) {
     ext2_release(file);
     assert(ext2_mkdir("/axon-dir") == 0);
     assert(ext2_mkdir("/axon-dir") == -4);
+    {
+        struct fs_file *src = NULL, *dst = NULL;
+        assert(ext2_create("/axon-rename-src", &src) == 0 && src);
+        assert(ext2_write(src, "new", 3, 0) == 3);
+        ext2_release(src);
+        assert(ext2_create("/axon-rename-dst", &dst) == 0 && dst);
+        assert(ext2_write(dst, "old", 3, 0) == 3);
+        ext2_release(dst);
+        assert(ext2_rename("/axon-rename-src", "/axon-rename-dst") == 0);
+        src = NULL;
+        assert(ext2_open("/axon-rename-src", &src) != 0 && !src);
+        assert(ext2_open("/axon-rename-dst", &dst) == 0 && dst);
+        memset(out, 0, sizeof(out));
+        assert(ext2_read(dst, out, 3, 0) == 3 && !memcmp(out, "new", 3));
+        ext2_release(dst);
+        assert(ext2_unlink("/axon-rename-dst") == 0);
+        assert(ext2_unlink("/axon-rename-dst") == -3);
+    }
     /* A real Debian dpkg/info directory is far larger than 12 direct blocks.
      * Long unique names force indirect directory growth on 1K and 4K images. */
     for (unsigned i = 0; i < 220; i++) {
@@ -182,6 +207,90 @@ int main(int argc, char **argv) {
     assert(ext2_symlink("/axon-dir/link", "large", 1000, 1000) == 0);
     assert(ext2_symlink("/axon-dir/link", "other", 0, 0) == -17);
     assert(ext2_chmod("/axon-dir/link", 0600) != 0);
+    {
+        uint32_t free_inodes = g_ext2->sb.s_free_inodes_count;
+        uint32_t free_blocks = g_ext2->sb.s_free_blocks_count;
+        struct fs_file *dst = NULL, *src = NULL, *named = NULL;
+        char bytes[4] = {0};
+        assert(ext2_create("/axon-dir/dst-open", &dst) == 0);
+        assert(ext2_write(dst, "old", 3, 0) == 3);
+        assert(ext2_create("/axon-dir/src-new", &src) == 0);
+        assert(ext2_write(src, "new", 3, 0) == 3);
+        ext2_release(src);
+        assert(ext2_rename("/axon-dir/src-new", "/axon-dir/dst-open") == 0);
+        assert(ext2_read(dst, bytes, 3, 0) == 3 && !memcmp(bytes, "old", 3));
+        assert(ext2_open("/axon-dir/dst-open", &named) == 0);
+        assert(ext2_read(named, bytes, 3, 0) == 3 && !memcmp(bytes, "new", 3));
+        ext2_release(dst); ext2_release(named);
+        assert(ext2_unlink("/axon-dir/dst-open") == 0);
+        assert(g_ext2->sb.s_free_inodes_count == free_inodes);
+        assert(g_ext2->sb.s_free_blocks_count == free_blocks);
+    }
+    {
+        uint32_t free_inodes = g_ext2->sb.s_free_inodes_count;
+        uint32_t free_blocks = g_ext2->sb.s_free_blocks_count;
+        struct fs_file *first = NULL, *second = NULL, *replacement = NULL;
+        char bytes[4] = {0};
+        struct stat st;
+        assert(ext2_create("/axon-dir/open-unlink", &first) == 0 && first);
+        assert(ext2_write(first, "old", 3, 0) == 3);
+        assert(ext2_open("/axon-dir/open-unlink", &second) == 0 && second);
+        assert(ext2_unlink("/axon-dir/open-unlink") == 0);
+        assert(ext2_fill_stat(first, &st) == 0 && st.st_nlink == 0);
+        assert(ext2_create("/axon-dir/replacement", &replacement) == 0);
+        assert(ext2_write(replacement, "new", 3, 0) == 3);
+        assert(ext2_read(first, bytes, 3, 0) == 3 && !memcmp(bytes, "old", 3));
+        ext2_release(first);
+        assert(ext2_write(second, "OLD", 3, 0) == 3);
+        assert(ext2_read(replacement, bytes, 3, 0) == 3 && !memcmp(bytes, "new", 3));
+        ext2_release(second);
+        ext2_release(replacement);
+        assert(ext2_unlink("/axon-dir/replacement") == 0);
+        assert(g_ext2->sb.s_free_inodes_count == free_inodes);
+        assert(g_ext2->sb.s_free_blocks_count == free_blocks);
+    }
+    {
+        uint32_t free_inodes = g_ext2->sb.s_free_inodes_count;
+        uint32_t free_blocks = g_ext2->sb.s_free_blocks_count;
+        char target[62], out[62];
+        memset(target, 'x', 61); target[61] = 0;
+        assert(ext2_symlink("/axon-dir/open-symlink", target, 0, 0) == 0);
+        struct fs_file *link = NULL;
+        assert(ext2_open("/axon-dir/open-symlink", &link) == 0 && link);
+        assert(ext2_unlink("/axon-dir/open-symlink") == 0);
+        assert(ext2_read(link, out, 61, 0) == 61 && !memcmp(out, target, 61));
+        ext2_release(link);
+        assert(g_ext2->sb.s_free_inodes_count == free_inodes);
+        assert(g_ext2->sb.s_free_blocks_count == free_blocks);
+    }
+    {
+        struct fs_file *special = NULL, *again = NULL;
+        assert(ext2_create("/axon-dir/special", &special) == 0 && special);
+        struct ext2_file_handle *fh = special->driver_private;
+        struct ext2_inode saved = fh->inode;
+        struct ext2_inode unsupported = saved;
+        unsupported.i_mode = 0140000 | 0600; /* socket */
+        assert(e2_write_inode(g_ext2, fh->inode_no, &unsupported) == 0);
+        assert(ext2_unlink("/axon-dir/special") == -95);
+        assert(ext2_open("/axon-dir/special", &again) == 0 && again);
+        ext2_release(again);
+        assert(e2_write_inode(g_ext2, fh->inode_no, &saved) == 0);
+        ext2_release(special);
+        assert(ext2_unlink("/axon-dir/special") == 0);
+    }
+    {
+        uint32_t free_inodes = g_ext2->sb.s_free_inodes_count;
+        uint32_t free_blocks = g_ext2->sb.s_free_blocks_count;
+        char target[62]; memset(target, 'x', 61); target[61] = 0;
+        assert(ext2_symlink("/axon-dir/remove-fast", "target", 0, 0) == 0);
+        assert(ext2_unlink("/axon-dir/remove-fast") == 0);
+        assert(g_ext2->sb.s_free_inodes_count == free_inodes);
+        assert(g_ext2->sb.s_free_blocks_count == free_blocks);
+        assert(ext2_symlink("/axon-dir/remove-slow", target, 0, 0) == 0);
+        assert(ext2_unlink("/axon-dir/remove-slow") == 0);
+        assert(g_ext2->sb.s_free_inodes_count == free_inodes);
+        assert(g_ext2->sb.s_free_blocks_count == free_blocks);
+    }
     {
         char target[62], out[62], path[40];
         for (size_t n = 59; n <= 61; n++) {
@@ -294,7 +403,10 @@ int main(int argc, char **argv) {
     }
     assert(ext2_ftruncate(file, 0) == 0);
     assert(file->size == 0);
-    ext2_release(file); ext2_unmount_cleanup();
+    ext2_release(file);
+    assert(ext2_unlink("/axon-dir/large") == 0);
+    assert(ext2_unlink("/axon-dir/large") == -3);
+    ext2_unmount_cleanup();
     f = fopen(argv[1], "wb"); assert(f);
     assert(fwrite(disk, 1, disk_size, f) == disk_size); fclose(f); free(disk);
     puts("PASS: kernel ext2 driver created, wrote and reopened a real image");

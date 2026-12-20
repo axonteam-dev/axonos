@@ -66,7 +66,7 @@ static unsigned pc_hash(uint64_t backing_id, uint64_t generation, uint64_t page_
 }
 
 static struct pagecache_ent *pc_find_locked(uint64_t backing_id, uint64_t generation,
-                                             uint64_t page_index)
+                                              uint64_t page_index)
 {
     unsigned b = pc_hash(backing_id, generation, page_index);
     struct pagecache_ent *e;
@@ -76,6 +76,79 @@ static struct pagecache_ent *pc_find_locked(uint64_t backing_id, uint64_t genera
             return e;
     }
     return NULL;
+}
+
+void pagecache_zero_from(uint64_t backing_id, uint64_t file_off)
+{
+    if (!backing_id)
+        return;
+    uint64_t first_page = file_off >> 12;
+    size_t first_offset = (size_t)(file_off & 4095u);
+    for (unsigned i = 0; i < PAGECACHE_BUCKETS; i++) {
+        mm_dm_ctx_t dm = mm_enter_direct_map();
+        unsigned long irqf;
+        acquire_irqsave(&g_pc_lock, &irqf);
+        for (struct pagecache_ent *e = g_pc_bucket[i]; e; e = e->next) {
+            if (e->backing_id != backing_id || e->page_index < first_page)
+                continue;
+            size_t start = e->page_index == first_page ? first_offset : 0;
+            memset((uint8_t *)(uintptr_t)e->pa + start, 0, 4096u - start);
+        }
+        release_irqrestore(&g_pc_lock, irqf);
+        mm_leave_direct_map(dm);
+    }
+}
+
+/* A cached frame can be shared by processes independently of the filesystem's
+ * own storage. These helpers transfer only overlapping cached bytes and never
+ * create pages. Callers must serialize against inode mutation and pass kernel
+ * buffers. Limit each IRQ-disabled section to at most one page. */
+static int pc_copy_present(uint64_t backing_id, uint64_t generation,
+                           uint64_t file_off, void *buffer, size_t length,
+                           int update)
+{
+    if (!backing_id || (!buffer && length) ||
+        (uint64_t)length > UINT64_MAX - file_off)
+        return -1;
+    size_t done = 0;
+    while (done < length) {
+        uint64_t pos = file_off + (uint64_t)done;
+        size_t in_page = (size_t)(pos & 4095u);
+        size_t n = 4096u - in_page;
+        if (n > length - done)
+            n = length - done;
+        mm_dm_ctx_t dm = mm_enter_direct_map();
+        unsigned long irqf;
+        acquire_irqsave(&g_pc_lock, &irqf);
+        struct pagecache_ent *entry =
+            pc_find_locked(backing_id, generation, pos >> 12);
+        if (entry) {
+            uint8_t *cached = (uint8_t *)(uintptr_t)entry->pa + in_page;
+            uint8_t *user_buf = (uint8_t *)buffer + done;
+            if (update)
+                memcpy(cached, user_buf, n);
+            else
+                memcpy(user_buf, cached, n);
+            entry->referenced = 1;
+            entry->last_used = ++g_pc_tick;
+        }
+        release_irqrestore(&g_pc_lock, irqf);
+        mm_leave_direct_map(dm);
+        done += n;
+    }
+    return 0;
+}
+
+int pagecache_overlay_present(uint64_t backing_id, uint64_t generation,
+                              uint64_t file_off, void *buffer, size_t length)
+{
+    return pc_copy_present(backing_id, generation, file_off, buffer, length, 0);
+}
+
+int pagecache_update_present(uint64_t backing_id, uint64_t generation,
+                             uint64_t file_off, const void *buffer, size_t length)
+{
+    return pc_copy_present(backing_id, generation, file_off, (void *)buffer, length, 1);
 }
 
 /* A short read need not mean EOF. Reject missing bytes instead of caching a

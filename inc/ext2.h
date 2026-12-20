@@ -80,6 +80,11 @@ struct ext2_dir_entry {
 
 #define EXT2_SUPER_MAGIC 0xEF53
 
+struct ext2_statfs_info {
+    uint64_t blocks, free_blocks, available_blocks, files, free_files;
+    uint32_t block_size;
+};
+
 int ext2_mount_from_memory(void *image, size_t size);
 void ext2_ls_root(void);
 int ext2_read_file_root(const char *name, void *out_buf, size_t buf_size);
@@ -94,5 +99,8 @@ int ext2_ftruncate(struct fs_file *file, off_t length);
 int ext2_symlink(const char *path, const char *target, uint32_t uid, uint32_t gid);
 int ext2_fchmod_file(struct fs_file *file, mode_t mode);
 int ext2_fchown_file(struct fs_file *file, uint32_t uid, uint32_t gid);
+int ext2_statfs(struct ext2_statfs_info *out);
+int ext2_sync_mount(void);
+int ext2_has_open_files(void);
 
 #endif /* INC_EXT2_H */

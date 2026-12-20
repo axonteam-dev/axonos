@@ -20,75 +20,47 @@ def run(*args, **kw):
 
 
 def test_bridge_host(d):
-    """Synthetic positive and fail-closed cases, including graphics/overlaps."""
+    """Synthetic Linux boot_params validation and fail-closed write planning."""
     library = d / "bridge.so"
     run("gcc", "-shared", "-fPIC", "-O2", "-I", str(LAB), "-I", str(ROOT / "inc"),
         str(LAB / "linux_bridge.c"), str(LAB / "efi_check.c"),
         str(ROOT / "mem/bootmem.c"), "-o", str(library))
-    class Locations(ctypes.Structure):
-        _fields_ = [(n, ctypes.c_uint32) for n in
-                    ("params", "cmdline", "bridge_start", "bridge_end", "output")]
     lib = ctypes.CDLL(str(library))
-    lib.linux_bridge_build.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
-                                      ctypes.POINTER(Locations), ctypes.c_void_p,
-                                      ctypes.c_size_t]
-    lib.linux_bridge_build.restype = ctypes.c_int
+    lib.linux_bootparams_validate.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.linux_bootparams_validate.restype = ctypes.c_int
     class Range(ctypes.Structure):
         _fields_ = [("start", ctypes.c_uint64), ("end", ctypes.c_uint64)]
     lib.linux_bridge_check_writes.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(Range), ctypes.c_size_t,
         ctypes.POINTER(Range), ctypes.c_size_t]
     lib.linux_bridge_check_writes.restype = ctypes.c_int
-    loc = Locations(0x70000, 0x80000, 0x100000, 0x120000, 0x110000)
     params = bytearray(4096)
     params[0x1e8] = 1
+    struct.pack_into("<I", params, 0x202, 0x53726448)
     struct.pack_into("<QQI", params, 0x2d0, 0, 64 * 1024 * 1024, 1)
+    struct.pack_into("<I", params, 0x228, 0x80000)
     struct.pack_into("<II", params, 0x218, 0x300000, 0x5000)
     params[6], params[7], params[0xe], params[0xf] = 3, 80, 25, 1
+
     cmd = ctypes.create_string_buffer(b"axon.init=test", 2048)
 
-    def build(p, location=loc, capacity=8192, command=cmd):
+    def validate(p, command=cmd):
         src = (ctypes.c_ubyte * 4096).from_buffer_copy(p)
-        output = (ctypes.c_ubyte * 8192)(*([0xa5] * 8192))
-        ret = lib.linux_bridge_build(src, command, ctypes.byref(location), output, capacity)
-        data = bytes(output)
-        if ret < 0:
-            assert data == b"\xa5" * 8192, "failure wrote to output"
-        return ret, data
+        return lib.linux_bootparams_validate(src, command)
 
-    def tags(data):
-        result, pos = {}, 8
-        while True:
-            typ, size = struct.unpack_from("<II", data, pos)
-            result[typ] = data[pos:pos + size]
-            if not typ:
-                return result
-            pos += (size + 7) & ~7
-
-    ret, data = build(params)
-    assert ret > 0
-    t = tags(data)
-    assert set(t) == {0, 1, 3, 6, 8}
-    assert t[1][8:] == b"axon.init=test\0"
-    assert struct.unpack_from("<II", t[3], 8) == (0x300000, 0x305000)
-    assert t[3][16:] == b"initfs\0"
-    assert struct.unpack_from("<II", t[6], 8) == (24, 0)
-    assert struct.unpack_from("<QIIIBB", t[8], 8) == (0xb8000, 160, 80, 25, 16, 2)
+    assert validate(params) == 0
     gfx = params.copy()
-    gfx[0xf] = 0x23
+    gfx[0xf] = 0x70
     struct.pack_into("<HHH", gfx, 0x12, 800, 600, 32)
     struct.pack_into("<I", gfx, 0x18, 0xe0000000)
     struct.pack_into("<H", gfx, 0x24, 3200)
+    struct.pack_into("<I", gfx, 0x1c, 3200 * 600)
     gfx[0x26:0x2c] = bytes([8, 16, 8, 8, 8, 0])
-    ret, data = build(gfx)
-    assert ret > 0
-    fb = tags(data)[8]
-    assert struct.unpack_from("<QIIIBB", fb, 8) == (0xe0000000, 3200, 800, 600, 32, 1)
-    assert fb[32:38] == bytes([16, 8, 8, 8, 0, 8])
+    assert validate(gfx) == 0
     bad = []
     q = params.copy(); struct.pack_into("<Q", q, 0x250, 1); bad.append(q)
     q = params.copy(); struct.pack_into("<I", q, 0xc0, 1); bad.append(q)
-    q = params.copy(); struct.pack_into("<I", q, 0x218, 0x100000); bad.append(q)
+    q = params.copy(); struct.pack_into("<I", q, 0x218, 0x4000000); bad.append(q)
     q = params.copy(); struct.pack_into("<QQ", q, 0x2d0, 0xfffffffffffff000, 0x2000); bad.append(q)
     q = params.copy(); q[0x1e8] = 2
     struct.pack_into("<QQI", q, 0x2d0 + 20, 0x301000, 0x1000, 2); bad.append(q)
@@ -96,11 +68,9 @@ def test_bridge_host(d):
     q = params.copy(); q[0xf] = 0x42; bad.append(q)
     q = gfx.copy(); q[0x29] = 16; bad.append(q)
     q = gfx.copy(); struct.pack_into("<I", q, 0x18, 0x300000); bad.append(q)
-    for p in bad:
-        assert build(p)[0] < 0
-    assert build(params, capacity=64)[0] < 0
-    assert build(params, Locations(0x70000, 0x80000, 0x100000, 0x120000, 0x200000))[0] < 0
-    assert build(params, command=ctypes.create_string_buffer(b"x" * 2048, 2048))[0] < 0
+    for index, p in enumerate(bad):
+        assert validate(p) < 0, f"invalid boot_params case {index} was accepted"
+    assert validate(params, ctypes.create_string_buffer(b"x" * 2048, 2048)) < 0
 
     def plan(p, writes, protected):
         src = (ctypes.c_ubyte * 4096).from_buffer_copy(p)
@@ -110,8 +80,8 @@ def test_bridge_host(d):
         assert bytes(src) == bytes(p)
         return result
 
-    live = [(0x70000, 0x71000), (0x80000, 0x80800),  # params, cmd
-            (0x100000, 0x120000), (0x300000, 0x305000),  # bridge, initrd
+    live = [(0x100000, 0x120000), (0x300000, 0x305000),
+            (0x70000, 0x71000), (0x80000, 0x80800),
             (0xe0000000, 0xe0200000)]  # framebuffer
     assert plan(params, [(0x200000, 0x201000), (0x201000, 0x202000)], live) == 0
     for candidate in ([(0x100000, 0x101000)], [(0x304000, 0x306000)],
@@ -126,7 +96,7 @@ def test_bridge_host(d):
     assert plan(params, [(0x200000, 0x201000)], [(1, 1)]) < 0
     q = params.copy(); struct.pack_into("<Q", q, 0x2d0 + 8, 0x100000000)
     assert plan(q, [(0xe0000000, 0xe0001000)], live) < 0
-    print("PASS: MB2 tags and fail-closed write preflight (synthetic maps/ranges)")
+    print("PASS: Linux boot_params validation and fail-closed write preflight")
 
 
 def main():
@@ -232,9 +202,9 @@ def main():
             assert re.search(r"LINUX_PROBE RESERVE_OK initrd_free_before=[0-9a-f]{8} "
                              r"initrd_free_after=00000000 params_free_after=00000000 "
                              r"unchanged=yes", output)
-            assert "LINUX_BRIDGE MB2_OK" in output
+            assert "LINUX_BOOTPARAMS VALID_OK" in output
             assert "LINUX_BRIDGE PREFLIGHT_OVERLAPS_REJECTED" in output
-            assert "LINUX_BRIDGE HANDOFF_BLOCKED" in output
+            assert "LINUX_BOOTPARAMS HANDOFF_BLOCKED" in output
             if graphics:
                 assert re.search(r"LINUX_PROBE video=000000(23|70)", output), "no linear framebuffer"
     print("PASS: isolated GRUB BIOS Linux-protocol boot and real E820 parsing")

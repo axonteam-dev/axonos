@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-int vbe_init_from_multiboot(uint32_t multiboot_magic, uint64_t multiboot_info);
+int vbe_init_from_linux_bootparams(uint64_t linux_boot_params_phys);
 int vbe_is_available(void);
 int vbe_attach_framebuffer(void *frontbuf, uint32_t width, uint32_t height, uint32_t pitch, uint32_t bpp);
 /* Undo vbe_attach_framebuffer (e.g. when the text console fails to come up). */
@@ -55,5 +55,4 @@ void vbefb_update_cursor(void);
 /* Virtual-console switch: save/restore text buffer (4-byte cells: glyph16, attr). */
 void vbefb_snapshot_screen(uint8_t *out, size_t max_bytes);
 void vbefb_restore_screen(const uint8_t *src, uint32_t cols, uint32_t rows);
-
 

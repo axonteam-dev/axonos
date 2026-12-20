@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory(prefix="axon-initfs-cache-", dir="/tmp/opencode
         write_executable(fakebin / name, "#!/bin/sh\nexit 77\n")
     write_executable(
         fakebin / "grub-mkrescue",
-        '#!/bin/sh\nset -eu\n[ "$1" = -o ]\ncat "$3/boot/axonos.elf" > "$2"\n',
+        '#!/bin/sh\nset -eu\n[ "$1" = -o ]\ncat "$3/boot/axon" > "$2"\n',
     )
     env = dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}", GLIBC_ROOTFS=str(rootfs))
     helper = tools / "initfs-cache.py"
@@ -119,9 +119,9 @@ with tempfile.TemporaryDirectory(prefix="axon-initfs-cache-", dir="/tmp/opencode
     assert fingerprint() != key
     source_sfs.write_bytes(b"source")
     assert fingerprint() == key
-    (tools / "prepare-xfce-performance.py").write_text("# changed preparation\n")
+    (tools / "slim-live-rootfs.sh").write_text("# changed preparation\n")
     assert fingerprint() != key
-    (tools / "prepare-xfce-performance.py").write_text("# test input\n")
+    (tools / "slim-live-rootfs.sh").write_text("# test input\n")
     assert fingerprint() == key
 
     (build / "include/config/auto.conf").write_text("AUTOFS_FS=m\n")

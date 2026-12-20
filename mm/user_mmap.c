@@ -7,6 +7,7 @@
 #include <user_layout.h>
 #include <exec.h>
 #include <fs.h>
+#include <stat.h>
 #include <thread.h>
 #include <process.h>
 #include <heap.h>
@@ -29,6 +30,15 @@ static struct fs_file *user_mmap_fd_get(thread_t *t, int fd) {
     if (t->process)
         return t->process->fds[fd];
     return t->fds[fd];
+}
+
+/* ext2 does not yet publish a coherent identity to the shared page cache.
+ * Fail before MAP_FIXED changes the address space rather than succeed and
+ * deliver a fatal page fault on the first access. */
+static int user_mmap_ext2_shared_unsupported(struct fs_file *file) {
+    struct fs_driver *drv = file ? fs_get_file_driver(file) : NULL;
+    return file && drv && drv->ops && drv->ops->name &&
+           strcmp(drv->ops->name, "ext2") == 0;
 }
 
 static int user_mmap_watch(thread_t *t) {
@@ -273,9 +283,13 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
             return user_mm_ret_err(USER_MM_ENOMEM);
     }
     /* Validate before MAP_FIXED can remove an existing mapping. */
-    if (!(flags & MAP_ANONYMOUS) &&
-        !user_mmap_fd_get(tcur ? tcur : cur, (int)(int64_t)a5))
-        return user_mm_ret_err(USER_MM_EBADF);
+    if (!(flags & MAP_ANONYMOUS)) {
+        struct fs_file *file = user_mmap_fd_get(tcur ? tcur : cur, (int)(int64_t)a5);
+        if (!file)
+            return user_mm_ret_err(USER_MM_EBADF);
+        if (shared_mapping && user_mmap_ext2_shared_unsupported(file))
+            return user_mm_ret_err(USER_MM_ENODEV);
+    }
 
     uintptr_t top_limit = user_as_mmap_brk_top_limit(tcur);
     if (top_limit > (uintptr_t)USER_STACK_TOP)
@@ -957,6 +971,11 @@ static int msync_writeback_shared(thread_t *t, struct fs_file *file,
         return USER_MM_EFAULT;
     if (file->type != FS_TYPE_REG || fbdev_is_fb0_file(file))
         return 0;
+    struct stat st;
+    if (vfs_fstat(file, &st) != 0 || st.st_size < 0)
+        return USER_MM_EIO;
+    uint64_t file_size = (uint64_t)st.st_size;
+    int wrote = 0;
     uint8_t page[4096];
     for (uintptr_t va = lo & ~4095UL; va < hi; va += 4096UL) {
         uint64_t pa = 0;
@@ -967,12 +986,25 @@ static int msync_writeback_shared(thread_t *t, struct fs_file *file,
             n = (size_t)(hi - va);
         if (n == 0)
             break;
+        if (va < vm_start || file_off > UINT64_MAX - (uint64_t)(va - vm_start))
+            return USER_MM_EIO;
+        uint64_t off = file_off + (uint64_t)(va - vm_start);
+        /* Linux must not extend a file to the end of its final mapped page. */
+        if (off >= file_size)
+            continue;
+        if ((uint64_t)n > file_size - off)
+            n = (size_t)(file_size - off);
         if (mm_copy_from_user(t->mm, page, (uint64_t)va, n) != 0)
             return USER_MM_EFAULT;
-        uint64_t off = file_off + (uint64_t)(va - vm_start);
         ssize_t wr = fs_write(file, page, n, (size_t)off);
         if (wr < 0 || (size_t)wr != n)
             return USER_MM_EIO;
+        wrote = 1;
+    }
+    if (wrote) {
+        int rc = fs_sync_file(file);
+        if (rc < 0)
+            return -rc;
     }
     return 0;
 }

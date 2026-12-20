@@ -14,12 +14,14 @@
 
 static disk_ops_t *g_disks[DISK_MAX_DEVICES];
 static int g_disk_count = 0;
+/* Protected by g_disk_io_lock. Set even on failed writes, which may have
+ * reached the device partially; clear only after a successful barrier. */
+static uint8_t g_disk_needs_flush[DISK_MAX_DEVICES];
 
 /*
  * Several transports share command rings or DMA bounce buffers, including
- * across device IDs.  Fail concurrent requests rather than corrupting data.
- * A blocking spinlock is unsafe here: a preempted owner may need the same CPU
- * to resume, and some callers run before the scheduler is initialized.
+ * across device IDs. Serialize requests instead of dropping concurrent I/O.
+ * Disk operations run in thread/boot context, not from interrupt handlers.
  */
 static spinlock_t g_disk_io_lock;
 
@@ -69,8 +71,7 @@ int disk_read_sectors(int device_id, uint32_t lba, void *buf, uint32_t sectors) 
 	disk_ops_t *disk = g_disks[device_id];
 	if (!disk || !disk->read)
 		return -1;
-	if (!try_acquire(&g_disk_io_lock))
-		return -1;
+	acquire(&g_disk_io_lock);
 
 	int result = disk->read(device_id, lba, buf, sectors);
 	release(&g_disk_io_lock);
@@ -83,9 +84,9 @@ int disk_write_sectors(int device_id, uint32_t lba, const void *buf, uint32_t se
 	disk_ops_t *disk = g_disks[device_id];
 	if (!disk || !disk->write)
 		return -1;
-	if (!try_acquire(&g_disk_io_lock))
-		return -1;
+	acquire(&g_disk_io_lock);
 
+	g_disk_needs_flush[device_id] = 1;
 	int result = disk->write(device_id, lba, buf, sectors);
 	release(&g_disk_io_lock);
 	return result;
@@ -97,12 +98,31 @@ int disk_flush(int device_id) {
 	disk_ops_t *disk = g_disks[device_id];
 	if (!disk || !disk->flush)
 		return DISK_ERR_UNSUPPORTED;
-	if (!try_acquire(&g_disk_io_lock))
-		return DISK_ERR_BUSY;
+	acquire(&g_disk_io_lock);
 
 	int result = disk->flush(device_id);
+	if (result == 0)
+		g_disk_needs_flush[device_id] = 0;
 	release(&g_disk_io_lock);
 	return result;
+}
+
+int disk_flush_dirty(void) {
+	int first_error = 0;
+	for (int id = 0; id < g_disk_count; id++) {
+		acquire(&g_disk_io_lock);
+		if (g_disk_needs_flush[id]) {
+			disk_ops_t *disk = g_disks[id];
+			int rc = (!disk || !disk->flush) ? DISK_ERR_UNSUPPORTED :
+				disk->flush(id);
+			if (rc == 0)
+				g_disk_needs_flush[id] = 0;
+			else if (!first_error)
+				first_error = rc;
+		}
+		release(&g_disk_io_lock);
+	}
+	return first_error;
 }
 
 int disk_update_sectors(int device_id, uint32_t lba, void *scratch, uint32_t sectors,
@@ -117,12 +137,12 @@ int disk_update_sectors(int device_id, uint32_t lba, void *scratch, uint32_t sec
 	disk_ops_t *disk = g_disks[device_id];
 	if (!disk || !disk->read || !disk->write)
 		return -1;
-	if (!try_acquire(&g_disk_io_lock))
-		return -1;
+	acquire(&g_disk_io_lock);
 
 	int result = disk->read(device_id, lba, scratch, sectors);
 	if (result == 0) {
 		memcpy((uint8_t *)scratch + offset, data, length);
+		g_disk_needs_flush[device_id] = 1;
 		result = disk->write(device_id, lba, scratch, sectors);
 	}
 	release(&g_disk_io_lock);

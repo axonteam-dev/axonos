@@ -1505,6 +1505,7 @@ int ramfs_ftruncate(struct fs_file *file, off_t length) {
         ramfs_free_data_owned(n);
         n->size = 0;
         file->size = 0;
+        pagecache_zero_from(PAGECACHE_ID_RAMFS(n->ino), 0);
         ramfs_inode_changed(n);
         file->backing_gen = n->generation;
         release(&n->io_lock);
@@ -1541,6 +1542,7 @@ int ramfs_ftruncate(struct fs_file *file, off_t length) {
             }
             n->size = newsize;
             file->size = (off_t)n->size;
+            pagecache_zero_from(PAGECACHE_ID_RAMFS(n->ino), newsize);
             ramfs_inode_changed(n);
             file->backing_gen = n->generation;
             release(&n->io_lock);
@@ -1555,6 +1557,7 @@ int ramfs_ftruncate(struct fs_file *file, off_t length) {
         n->size = newsize;
         n->capacity = newsize;
         file->size = (off_t)n->size;
+        pagecache_zero_from(PAGECACHE_ID_RAMFS(n->ino), newsize);
         ramfs_inode_changed(n);
         file->backing_gen = n->generation;
         release(&n->io_lock);
@@ -1562,6 +1565,7 @@ int ramfs_ftruncate(struct fs_file *file, off_t length) {
     }
     /* Grow: Linux tmpfs fallocate raises i_size and leaves holes. Page cache
      * zeros on fault; MAP_SHARED attaches stay coherent (no generation bump). */
+    pagecache_zero_from(PAGECACHE_ID_RAMFS(n->ino), n->size);
     n->size = newsize;
     file->size = (off_t)n->size;
     n->mtime = n->ctime = ramfs_now();

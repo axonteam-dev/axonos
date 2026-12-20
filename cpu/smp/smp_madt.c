@@ -14,19 +14,7 @@ struct acpi_sdt_hdr {
 	uint32_t creator_revision;
 } __attribute__((packed));
 
-/* Multiboot2 mmap entry (tag type 6) */
-typedef struct {
-	uint64_t addr;
-	uint64_t len;
-	uint32_t type;
-	uint32_t zero;
-} __attribute__((packed)) mb2_mmap_ent_t;
-
 #define MADT_ENTRIES_OFF 44u
-#define MB2_MAGIC 0x36d76289u
-/* GRUB multiboot2.h: ACPI RSDP embedded in info tag payload */
-#define MB2_TAG_ACPI_OLD 14u
-#define MB2_TAG_ACPI_NEW 15u
 
 static int acpi_sum_ok(const void *tbl, uint32_t len) {
 	if (len < sizeof(struct acpi_sdt_hdr))
@@ -93,80 +81,11 @@ static int rsdp_find_legacy_rom(uint64_t *xsdt_or_rsdt_pa, int *use_xsdt) {
 	return scan_rsdp_region(0xE0000u, 0x20000u, xsdt_or_rsdt_pa, use_xsdt);
 }
 
-static int rsdp_scan_mb2_acpi_mmap(uint64_t multiboot_info_ptr, uint64_t *root_pa, int *use_xsdt) {
-	uint8_t *p = (uint8_t *)(uintptr_t)multiboot_info_ptr;
-	uint32_t total_size = *(uint32_t *)p;
-	if (total_size < 16 || total_size > (64u * 1024u * 1024u))
-		return -1;
-
-	uint32_t off = 8;
-	while (off + 8 <= total_size) {
-		uint32_t tag_type = *(uint32_t *)(p + off);
-		uint32_t tag_size = *(uint32_t *)(p + off + 4);
-		if (tag_size < 8)
-			break;
-		if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size)
-			break;
-		if (tag_type == 0)
-			break;
-
-		if (tag_type == 6 && tag_size >= 16) {
-			uint32_t entry_size = *(uint32_t *)(p + off + 8);
-			if (entry_size >= sizeof(mb2_mmap_ent_t)) {
-				uint32_t entries_off = off + 16;
-				uint32_t entries_end = off + tag_size;
-				for (uint32_t eoff = entries_off; eoff + entry_size <= entries_end; eoff += entry_size) {
-					mb2_mmap_ent_t *e = (mb2_mmap_ent_t *)(p + eoff);
-					/* ACPI reclaimable / ACPI NVS — VMware places RSDP+XSDT+MADT here */
-					if (e->type != 3u && e->type != 4u)
-						continue;
-					if (e->len == 0)
-						continue;
-					if (scan_rsdp_region(e->addr, e->len, root_pa, use_xsdt) == 0)
-						return 0;
-				}
-			}
-		}
-
-		off += (tag_size + 7) & ~7u;
-	}
-	return -1;
-}
-
-/* Inline ACPI 1.0/2.0+ RSDP copy from bootloader (most reliable on VMware/GRUB). */
-static int rsdp_from_mb2_acpi_tags(uint64_t multiboot_info_ptr, uint64_t *root_pa, int *use_xsdt) {
-	uint8_t *p = (uint8_t *)(uintptr_t)multiboot_info_ptr;
-	uint32_t total_size = *(uint32_t *)p;
-	if (total_size < 16 || total_size > (64u * 1024u * 1024u))
-		return -1;
-
-	uint32_t off = 8;
-	while (off + 8 <= total_size) {
-		uint32_t tag_type = *(uint32_t *)(p + off);
-		uint32_t tag_size = *(uint32_t *)(p + off + 4);
-		if (tag_size < 8)
-			break;
-		if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size)
-			break;
-		if (tag_type == 0)
-			break;
-
-		if ((tag_type == MB2_TAG_ACPI_OLD || tag_type == MB2_TAG_ACPI_NEW) && tag_size >= 8u + 20u) {
-			const uint8_t *rp = (const uint8_t *)(p + off + 8);
-			if (parse_rsdp_at(rp, root_pa, use_xsdt) == 0)
-				return 0;
-		}
-
-		off += (tag_size + 7) & ~7u;
-	}
-	return -1;
-}
-
-static int locate_rsdp(uint64_t *root_pa, int *use_xsdt, uint32_t mb_magic, uint64_t mb_info) {
-	if (mb_magic == MB2_MAGIC && mb_info != 0) {
-		if (rsdp_from_mb2_acpi_tags(mb_info, root_pa, use_xsdt) == 0)
-			return 0;
-		if (rsdp_scan_mb2_acpi_mmap(mb_info, root_pa, use_xsdt) == 0)
+static int locate_rsdp(uint64_t *root_pa, int *use_xsdt, uint64_t boot_params_phys) {
+	if (boot_params_phys) {
+		uint64_t rsdp = *(const uint64_t *)(uintptr_t)
+				(boot_params_phys + 0x70u);
+		if (rsdp && parse_rsdp_at(acpi_phys8(rsdp), root_pa, use_xsdt) == 0)
 			return 0;
 	}
 	if (rsdp_find_legacy_rom(root_pa, use_xsdt) == 0)
@@ -225,13 +144,13 @@ static void sort_u8(uint8_t *a, int n) {
 	}
 }
 
-int smp_madt_enumerate(uint8_t bsp_apic, int *out_n, uint8_t out_map[SMP_MAX_CPUS], uint32_t mb_magic,
-		       uint64_t mb_info) {
+int smp_madt_enumerate(uint8_t bsp_apic, int *out_n, uint8_t out_map[SMP_MAX_CPUS],
+		       uint64_t boot_params_phys) {
 	uint64_t root = 0;
 	int xsdt = 0;
 	if (!out_n || !out_map)
 		return -1;
-	if (locate_rsdp(&root, &xsdt, mb_magic, mb_info) != 0)
+	if (locate_rsdp(&root, &xsdt, boot_params_phys) != 0)
 		return -1;
 	const struct acpi_sdt_hdr *madt = find_apic_table(root, xsdt);
 	if (!madt)

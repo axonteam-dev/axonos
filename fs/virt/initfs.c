@@ -1056,10 +1056,9 @@ int initfs_process_linux_bootparams(uint64_t boot_params_phys) {
     }
     klogprintf("initfs: Linux initrd phys 0x%llx size %llu\n",
                (unsigned long long)rd_pa, (unsigned long long)rd_sz);
-    /* Multiboot2 often reports a module base just above 1 MiB (e.g. 0x103000) while the
-     * decompressed payload ELF covers [0x100000, &_end). linker.payload.ld must place _end
-     * after *all* BSS (incl. .bss.* and COMMON) or this skip is too small and initrd still
-     * starts with kernel bytes (e.g. 53 55 56 57… = push rbx,rbp,…). */
+    /* GRUB may place the Linux initrd just above 1 MiB while the decompressed
+     * payload ELF covers [0x100000, &_end). linker.payload.ld must place _end
+     * after all BSS so the initrd does not overlap kernel memory. */
     {
         uintptr_t ke = (uintptr_t)(void *)_end;
         klogprintf("initfs: kernel &_end %p (ramdisk start %p)\n", (void *)ke, (void *)rd_pa);

@@ -28,6 +28,6 @@ binary frontend and dependencies. The source ISO is not modified or bundled.
 The Debian installer contains separately licensed components and Linux-specific
 modules, partitioning and operating-system installation steps. Do not copy its
 whole backend, rename it and expose it as an AxonOS installer: that can install
-the wrong OS or damage a disk. The preview has no disk operations. The
-existing AxonOS backend remains blocked until its GRUB, filesystem sync,
-shutdown and reboot tests succeed.
+the wrong OS or damage a disk. This preview has no disk operations. The separate
+AxonOS installer is available as `axon-install-tui`; it erases the selected
+whole disk after explicit confirmation.

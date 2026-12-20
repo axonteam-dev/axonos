@@ -4,8 +4,6 @@
 #include "linux_bridge.h"
 
 static struct bootmem map;
-static struct bootmem mb2_map;
-static uint8_t mb2[8192] __attribute__((aligned(8)));
 
 static void out8(uint16_t port, uint8_t value)
 {
@@ -109,27 +107,25 @@ void linux_boot_main(const uint8_t *p)
         hex((uint32_t)before);
         print(" initrd_free_after=00000000 params_free_after=00000000 unchanged=yes\n");
     }
-    struct linux_bridge_locations loc = {
-        (uint32_t)(uintptr_t)p, cmd, 0x100000, 0x120000, (uint32_t)(uintptr_t)mb2
-    };
-    int mb2_size = linux_bridge_build(p, (const char *)(uintptr_t)cmd, &loc,
-                                      mb2, sizeof mb2);
-    if (mb2_size > 0 &&
-        !bootmem_from_multiboot(&mb2_map, 0x36d76289u, mb2, 0x100000000ULL) &&
-        !bootmem_free_bytes(&mb2_map, rd, (uint64_t)rd + size) &&
-        !bootmem_free_bytes(&mb2_map, (uintptr_t)p, (uint64_t)(uintptr_t)p + 4096) &&
-        !bootmem_free_bytes(&mb2_map, cmd, (uint64_t)cmd + 1) &&
-        !bootmem_free_bytes(&mb2_map, loc.bridge_start, loc.bridge_end) &&
+    struct bootmem linux_map;
+    if (linux_bootparams_validate(p, (const char *)(uintptr_t)cmd) == 0 &&
+        !bootmem_from_linux_bootparams(&linux_map, p, 4096, 0x100000000ULL) &&
+        !bootmem_free_bytes(&linux_map, rd, (uint64_t)rd + size) &&
+        !bootmem_free_bytes(&linux_map, (uintptr_t)p, (uint64_t)(uintptr_t)p + 4096) &&
+        !bootmem_free_bytes(&linux_map, cmd, (uint64_t)cmd + 1) &&
         checksum(p, 4096) == params_hash &&
         checksum((const uint8_t *)(uintptr_t)cmd, cmd_len + 1) == cmd_hash &&
         checksum((const uint8_t *)(uintptr_t)rd, size) == rd_hash) {
-        print("LINUX_BRIDGE MB2_OK bytes="); hex((uint32_t)mb2_size);
+        print("LINUX_BOOTPARAMS VALID_OK");
         print(" reservations=ok sources=unchanged\n");
-    } else print("LINUX_BRIDGE MB2_FAIL\n");
-    struct linux_bridge_range protected_ranges[] = {
-        {loc.bridge_start, loc.bridge_end}, {rd, (uint64_t)rd + size}
+    } else print("LINUX_BOOTPARAMS VALID_FAIL\n");
+    struct linux_bridge_range live[] = {
+        {0x100000, 0x120000}, {rd, (uint64_t)rd + size}
     };
-    struct linux_bridge_range bad_write = {loc.bridge_start, loc.bridge_start + 4096};
+    struct linux_bridge_range protected_ranges[] = {
+        {0x100000, 0x120000}, {rd, (uint64_t)rd + size}
+    };
+    struct linux_bridge_range bad_write = {live[0].start, live[0].start + 4096};
     if (linux_bridge_check_writes(p, &bad_write, 1, protected_ranges, 2) < 0) {
         bad_write.start = rd;
         bad_write.end = (uint64_t)rd + size;
@@ -137,7 +133,7 @@ void linux_boot_main(const uint8_t *p)
             print("LINUX_BRIDGE PREFLIGHT_OVERLAPS_REJECTED\n");
         else print("LINUX_BRIDGE PREFLIGHT_FAIL\n");
     } else print("LINUX_BRIDGE PREFLIGHT_FAIL\n");
-    print("LINUX_BRIDGE HANDOFF_BLOCKED unverified_stub_writes\n");
+    print("LINUX_BOOTPARAMS HANDOFF_BLOCKED unverified_stub_writes\n");
     print("LINUX_PROBE DONE\n");
     for (;;) __asm__ volatile ("cli; hlt");
 }

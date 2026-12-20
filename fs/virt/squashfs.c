@@ -655,7 +655,12 @@ static int sq_read_inode(struct squashfs_sb *s, uint64_t inode_ref, struct squas
             return -1;
         out->nlink = rd32(b + 0);
         slen = rd32(b + 4);
-        out->symlink_size = (uint16_t)(slen > 0xffffu ? 0xffffu : slen);
+        /* The in-memory inode stores this length in 16 bits. Reject corrupt
+         * metadata before allocation rather than requesting gigabytes or
+         * wrapping slen + 1 at UINT32_MAX. */
+        if (slen > 0xffffu)
+            return -1;
+        out->symlink_size = (uint16_t)slen;
         out->file_size = slen;
         out->symlink = (char *)kmalloc(slen + 1);
         if (!out->symlink)
@@ -670,8 +675,11 @@ static int sq_read_inode(struct squashfs_sb *s, uint64_t inode_ref, struct squas
         out->symlink[slen] = '\0';
         if (type == SQUASHFS_LSYMLINK_TYPE) {
             /* skip xattr u32 */
-            if (sq_meta_read(s, &block_abs, &offset, NULL, 4) != 0)
+            if (sq_meta_read(s, &block_abs, &offset, NULL, 4) != 0) {
+                kfree(out->symlink);
+                out->symlink = NULL;
                 return -1;
+            }
         }
         return 0;
     }

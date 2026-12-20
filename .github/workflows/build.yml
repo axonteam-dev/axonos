@@ -23,16 +23,18 @@ jobs:
         run: |
           ./configure BUILD_DIR=build-ci
           ./compile BUILD_DIR=build-ci kernel
-          grub-file --is-x86-multiboot2 build-ci/axonos.elf
+          '! grub-file --is-x86-multiboot2 build-ci/axonos.elf'
+          grub-file --is-x86-linux build-ci/axon
       - name: Switch to production and build ISO
         run: |
           ./configure BUILD_DIR=build-ci CONFIG_FILE=config.production.cfg
           ./compile BUILD_DIR=build-ci CONFIG_FILE=config.production.cfg OPTFLAGS='-O0 -g0' iso
-          grub-file --is-x86-multiboot2 build-ci/axonos.elf
+          '! grub-file --is-x86-multiboot2 build-ci/axonos.elf'
+          grub-file --is-x86-linux build-ci/axon
       - uses: actions/upload-artifact@v4
         with:
           name: axonos-production
           path: |
             build-ci/axonos.iso
-            build-ci/axonos.elf
+            build-ci/axon
           if-no-files-found: error

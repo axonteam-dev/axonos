@@ -431,7 +431,8 @@ static int ov_append_dirent(uint8_t **blob, size_t *len, size_t *cap,
         *cap = ncap;
     }
     memset(*blob + *len, 0, rec);
-    de.inode = ino ? ino : 1;
+    /* Zero asks getdents to obtain the full 64-bit overlay inode via stat. */
+    de.inode = ino;
     de.rec_len = (uint16_t)rec;
     de.name_len = (uint8_t)namelen;
     de.file_type = ftype;
@@ -455,8 +456,8 @@ static int ov_merge_readdir(const char *path, uint8_t **out_blob, size_t *out_le
     *out_blob = NULL;
     *out_len = 0;
 
-    (void)ov_append_dirent(&blob, &len, &cap, ".", EXT2_FT_DIR, 1);
-    (void)ov_append_dirent(&blob, &len, &cap, "..", EXT2_FT_DIR, 1);
+    (void)ov_append_dirent(&blob, &len, &cap, ".", EXT2_FT_DIR, 0);
+    (void)ov_append_dirent(&blob, &len, &cap, "..", EXT2_FT_DIR, 0);
 
     if (ov_upper_open(path, &up) == 0 && up->type == FS_TYPE_DIR) {
         int steps = 0;
@@ -486,7 +487,9 @@ static int ov_merge_readdir(const char *path, uint8_t **out_blob, size_t *out_le
                     else
                         snprintf(full, sizeof(full), "%s/%s", path, name);
                     if (!ramfs_path_is_whiteout(full) && !ov_name_in_blob(blob, len, name))
-                        (void)ov_append_dirent(&blob, &len, &cap, name, de->file_type, de->inode);
+                        /* Upper inode has a 64-bit overlay tag, which does not
+                         * fit this internal 32-bit dirent representation. */
+                        (void)ov_append_dirent(&blob, &len, &cap, name, de->file_type, 0);
                 }
                 off += de->rec_len;
             }
@@ -1117,9 +1120,11 @@ int overlayfs_fill_stat(struct fs_file *file, struct stat *st)
         struct fs_file *up = NULL;
         struct fs_file *lo = NULL;
         int got = -1;
+        int upper = 0;
         memset(st, 0, sizeof(*st));
         if (file->path && ov_upper_open(file->path, &up) == 0) {
             got = vfs_fstat(up, st);
+            upper = 1;
             ov_release_inner(up);
         } else if (file->path && squashfs_open_path(file->path, &lo) == 0) {
             got = squashfs_fill_stat(lo, st);
@@ -1130,6 +1135,8 @@ int overlayfs_fill_stat(struct fs_file *file, struct stat *st)
             st->st_nlink = 2;
             st->st_size = (off_t)fh->dir_blob_len;
         }
+        if (got == 0 && upper)
+            st->st_ino |= (ino_t)1ULL << 32;
         st->st_dev = 1;
         return 0;
     }
@@ -1144,8 +1151,11 @@ int overlayfs_fill_stat(struct fs_file *file, struct stat *st)
      * backing layer supplied an inode. Leaking squashfs st_dev here prevents
      * findmnt/df from recognizing lower-layer paths as part of the root mount.
      */
-    if (rc == 0)
+    if (rc == 0) {
+        if (fh->layer == OV_LAYER_UPPER)
+            st->st_ino |= (ino_t)1ULL << 32;
         st->st_dev = 1;
+    }
     return rc;
 }
 

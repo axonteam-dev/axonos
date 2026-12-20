@@ -78,15 +78,13 @@ class PerformanceDefaults(unittest.TestCase):
         self.run_helper(False)
         self.assertEqual((self.channels / "xfwm4.xml").read_text(), "<invalid")
 
-    def test_build_integration(self):
+    def test_build_uses_console_only_rootfs_slimming(self):
         build = (TOOLS / "build-glibc-iso.sh").read_text()
-        assets = build.index('bash "$ROOT/tools/prepare-xfce-assets.sh"')
-        defaults = build.index('python3 "$ROOT/tools/prepare-xfce-performance.py"')
-        caches = build.index('bash "$ROOT/tools/prepare-xfce-caches.sh"')
-        packing = build.index("mksquashfs", caches)
-        self.assertLess(assets, defaults)
-        self.assertLess(defaults, caches)
-        self.assertLess(caches, packing)
+        slimming = build.index('"$ROOT/tools/slim-live-rootfs.sh" "$ROOTFS"')
+        packing = build.index("mksquashfs", slimming)
+        self.assertLess(slimming, packing)
+        self.assertNotIn("prepare-xfce-", build)
+        self.assertNotIn("patch-fbdev-drv", build)
 
 
 if __name__ == "__main__":

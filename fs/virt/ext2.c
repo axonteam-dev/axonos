@@ -50,17 +50,40 @@ struct ext2_mount {
     uint32_t first_ino;
     uint32_t last_alloc_block;
     uint32_t last_alloc_inode;
+    uint32_t ro_compat;
     int write_started;
 };
 
 struct ext2_file_handle {
     uint32_t inode_no;
     struct ext2_inode inode;
+    struct ext2_file_handle *next_open;
+    int unlinked;
 };
 
 static struct fs_driver ext2_driver;
 static struct fs_driver_ops ext2_ops;
 static struct ext2_mount *g_ext2;
+/* Like the rest of the ext2 driver, this list currently relies on the
+ * kernel's non-preemptible, single-CPU filesystem execution model. */
+static struct ext2_file_handle *g_ext2_open_files;
+
+int ext2_has_open_files(void) {
+    return g_ext2_open_files != NULL;
+}
+
+static int e2_inode_has_open_files(uint32_t ino) {
+    for (struct ext2_file_handle *fh = g_ext2_open_files; fh; fh = fh->next_open)
+        if (fh->inode_no == ino)
+            return 1;
+    return 0;
+}
+
+static void e2_mark_open_unlinked(uint32_t ino) {
+    for (struct ext2_file_handle *fh = g_ext2_open_files; fh; fh = fh->next_open)
+        if (fh->inode_no == ino)
+            fh->unlinked = 1;
+}
 
 _Static_assert(sizeof(struct ext2_inode) == 128, "ext2 inode layout");
 
@@ -123,7 +146,16 @@ static int e2_bread(struct ext2_mount *m, uint32_t blk, void *buf) {
         uint32_t nsec = m->block_size / 512;
         if (e2_block_lba(m, off, &lba) != 0)
             return -1;
-        return disk_read_sectors(m->device_id, lba, buf, nsec);
+        int rc = disk_read_sectors(m->device_id, lba, buf, nsec);
+        if (rc != 0) {
+            static unsigned int report_budget = 16;
+            if (report_budget) {
+                report_budget--;
+                klogprintf("ext2: block read failed dev=%d block=%u lba=%u sectors=%u rc=%d\n",
+                           m->device_id, blk, lba, nsec, rc);
+            }
+        }
+        return rc;
     }
 }
 
@@ -195,6 +227,7 @@ static int e2_read_sb(struct ext2_mount *m) {
             return -1;
     }
     memcpy(sb, raw, sizeof(*sb));
+    m->ro_compat = sb->s_rev_level >= 1 ? e2_le32(raw + 100) : 0;
     if (sb->s_magic != EXT2_SUPER_MAGIC)
         return -1;
     /* This driver only understands ext2's directory file-type extension.
@@ -693,13 +726,14 @@ static int e2_dir_lookup(struct ext2_mount *m, struct ext2_inode *dir,
 
     if ((dir->i_mode & 0xF000) != 0x4000)
         return -1;
-    nblk = (dir->i_size + m->block_size - 1) / m->block_size;
-    if (nblk > 12 + m->block_size / 4)
+    nblk = dir->i_size / m->block_size + (dir->i_size % m->block_size != 0);
+    uint32_t ptrs = m->block_size / 4;
+    if (nblk > 12u + ptrs + ptrs * ptrs)
         return -2;
     buf = (uint8_t *)kmalloc(m->block_size);
     if (!buf)
         return -2;
-    for (fb = 0; fb < nblk && fb < 12 + m->block_size / 4; fb++) {
+    for (fb = 0; fb < nblk; fb++) {
         uint32_t phys = e2_get_block(m, dir, fb);
         uint32_t off = 0;
         if (phys == UINT32_MAX) {
@@ -735,7 +769,7 @@ static int e2_dir_add(struct ext2_mount *m, uint32_t dir_ino, struct ext2_inode 
                       const char *name, uint32_t ino, uint8_t ft) {
     uint32_t nlen = (uint32_t)strlen(name);
     uint16_t need = (uint16_t)((sizeof(struct ext2_dir_entry) + nlen + 3u) & ~3u);
-    uint32_t fb, nblk;
+    uint32_t fb, nblk, pass;
     uint8_t *buf;
 
     /* HTree directories require index maintenance, not linear insertion. */
@@ -747,7 +781,12 @@ static int e2_dir_add(struct ext2_mount *m, uint32_t dir_ino, struct ext2_inode 
     nblk = dir->i_size / m->block_size + (dir->i_size % m->block_size != 0);
     /* e2_get_block/e2_set_block support direct, single- and double-indirect
      * blocks. Large directories (e.g. dpkg/info) cannot stop at block 12. */
-    for (fb = 0; fb <= nblk; fb++) {
+    /* Most sequential creates leave space at the end of the last block.
+     * Try it first, then inspect every earlier block before extending, so
+     * space freed by unlink remains reusable. This changes neither on-disk
+     * ordering guarantees nor metadata write/flush behavior. */
+    for (pass = 0; pass <= nblk; pass++) {
+        fb = (nblk && pass < nblk) ? (pass ? pass - 1 : nblk - 1) : nblk;
         uint32_t phys = e2_get_block(m, dir, fb);
         uint32_t off = 0;
         if (phys == UINT32_MAX) {
@@ -831,6 +870,58 @@ static int e2_dir_add(struct ext2_mount *m, uint32_t dir_ino, struct ext2_inode 
     return -1;
 }
 
+static int e2_dir_remove(struct ext2_mount *m, struct ext2_inode *dir,
+                         const char *name, uint32_t *removed_ino) {
+    uint32_t nblk, nlen = (uint32_t)strlen(name);
+    uint8_t *buf;
+
+    if ((dir->i_mode & 0xF000u) != S_IFDIR || !nlen || nlen > 255)
+        return -20;
+    nblk = dir->i_size / m->block_size + (dir->i_size % m->block_size != 0);
+    buf = (uint8_t *)kmalloc(m->block_size);
+    if (!buf)
+        return -12;
+
+    for (uint32_t fb = 0; fb < nblk; fb++) {
+        uint32_t phys = e2_get_block(m, dir, fb);
+        uint32_t off = 0, prev_off = UINT32_MAX;
+        if (phys == UINT32_MAX || !phys || e2_bread(m, phys, buf) != 0) {
+            kfree(buf);
+            return -5;
+        }
+        while (off + sizeof(struct ext2_dir_entry) <= m->block_size) {
+            struct ext2_dir_entry *de = (struct ext2_dir_entry *)(buf + off);
+            if (!e2_valid_dirent(de, m->block_size - off)) {
+                kfree(buf);
+                return -5;
+            }
+            if (de->inode && de->name_len == nlen &&
+                memcmp(buf + off + sizeof(*de), name, nlen) == 0) {
+                uint32_t ino = de->inode;
+                if (prev_off == UINT32_MAX) {
+                    de->inode = 0;
+                } else {
+                    struct ext2_dir_entry *prev =
+                        (struct ext2_dir_entry *)(buf + prev_off);
+                    prev->rec_len = (uint16_t)(prev->rec_len + de->rec_len);
+                }
+                if (e2_bwrite(m, phys, buf) != 0) {
+                    kfree(buf);
+                    return -5;
+                }
+                if (removed_ino)
+                    *removed_ino = ino;
+                kfree(buf);
+                return 0;
+            }
+            prev_off = off;
+            off += de->rec_len;
+        }
+    }
+    kfree(buf);
+    return -2;
+}
+
 static int e2_walk(struct ext2_mount *m, const char *rel, uint32_t *ino, struct ext2_inode *out) {
     uint32_t cur = 2;
     char tmp[512];
@@ -897,22 +988,17 @@ static int e2_relpath(const char *path, char *out, size_t cap) {
     return 0;
 }
 
-static int ext2_open(const char *path, struct fs_file **out_file) {
-    char rel[512];
-    uint32_t ino = 0;
-    struct ext2_inode inode;
+/* Create the same handle for a looked-up inode or one just created. */
+static int ext2_open_inode(const char *path, uint32_t ino,
+                           const struct ext2_inode *inode, struct fs_file **out_file) {
     struct fs_file *f;
     struct ext2_file_handle *fh;
 
-    if (!g_ext2 || !path)
-        return -1;
-    if (e2_relpath(path, rel, sizeof(rel)) != 0)
-        return -1;
-    if (e2_walk(g_ext2, rel, &ino, &inode) != 0)
+    if (!g_ext2 || !path || !inode || !out_file)
         return -1;
     /* For regular ext2 files i_dir_acl stores the high 32 bits of size. The
      * current data path is 32-bit; do not silently truncate large files. */
-    if ((inode.i_mode & 0xF000u) == S_IFREG && inode.i_dir_acl)
+    if ((inode->i_mode & 0xF000u) == S_IFREG && inode->i_dir_acl)
         return -1;
     f = (struct fs_file *)kmalloc(sizeof(*f));
     fh = (struct ext2_file_handle *)kmalloc(sizeof(*fh));
@@ -934,16 +1020,32 @@ static int ext2_open(const char *path, struct fs_file **out_file) {
         memcpy(pp, path, plen);
         f->path = pp;
     }
-    f->size = inode.i_size;
-    f->type = ((inode.i_mode & 0xF000) == 0x4000) ? FS_TYPE_DIR : FS_TYPE_REG;
+    f->size = inode->i_size;
+    f->type = ((inode->i_mode & 0xF000) == 0x4000) ? FS_TYPE_DIR : FS_TYPE_REG;
     f->inode_kind_known = 1;
-    f->is_symlink = ((inode.i_mode & 0xF000) == S_IFLNK);
+    f->is_symlink = ((inode->i_mode & 0xF000) == S_IFLNK);
     f->fs_private = ext2_driver.driver_data;
     fh->inode_no = ino;
-    fh->inode = inode;
+    fh->inode = *inode;
     f->driver_private = fh;
+    fh->next_open = g_ext2_open_files;
+    g_ext2_open_files = fh;
     *out_file = f;
     return 0;
+}
+
+static int ext2_open(const char *path, struct fs_file **out_file) {
+    char rel[512];
+    uint32_t ino = 0;
+    struct ext2_inode inode;
+
+    if (!g_ext2 || !path || !out_file)
+        return -1;
+    if (e2_relpath(path, rel, sizeof(rel)) != 0)
+        return -1;
+    if (e2_walk(g_ext2, rel, &ino, &inode) != 0)
+        return -1;
+    return ext2_open_inode(path, ino, &inode, out_file);
 }
 
 /* Handles cache an inode at open; refresh it before each operation so a
@@ -1150,7 +1252,8 @@ static ssize_t ext2_read(struct fs_file *file, void *buf, size_t size, size_t of
     }
     if (fh->inode.i_mode & 0x4000) {
         /* Directory: raw ext2 dirents (same as on disk). */
-        uint32_t nblk = (fh->inode.i_size + g_ext2->block_size - 1) / g_ext2->block_size;
+        uint32_t nblk = fh->inode.i_size / g_ext2->block_size +
+                        (fh->inode.i_size % g_ext2->block_size != 0);
         size_t want = size;
         if (offset >= fh->inode.i_size)
             return 0;
@@ -1282,8 +1385,48 @@ write_finish:
 static void ext2_release(struct fs_file *file) {
     if (!file)
         return;
-    if (file->driver_private)
-        kfree(file->driver_private);
+    struct ext2_file_handle *fh = file->driver_private;
+    if (fh) {
+        struct ext2_file_handle **pp = &g_ext2_open_files;
+        while (*pp && *pp != fh)
+            pp = &(*pp)->next_open;
+        if (*pp == fh)
+            *pp = fh->next_open;
+        if (fh->unlinked && !e2_inode_has_open_files(fh->inode_no)) {
+            int rc = -5;
+            if (g_ext2 && e2_read_inode(g_ext2, fh->inode_no, &fh->inode) == 0 &&
+                fh->inode.i_links_count == 0) {
+                uint16_t kind = fh->inode.i_mode & 0xF000u;
+                struct ext2_inode old = fh->inode;
+                if (kind == S_IFREG) {
+                    rc = ext2_ftruncate(file, 0);
+                    if (rc == 0 && fh->inode.i_blocks != 0)
+                        rc = -95;
+                } else if (kind == S_IFLNK) {
+                    rc = 0;
+                }
+                if (rc == 0) {
+                    struct ext2_inode empty;
+                    memset(&empty, 0, sizeof(empty));
+                    rc = e2_write_inode(g_ext2, fh->inode_no, &empty);
+                    if (rc == 0 && kind == S_IFLNK && old.i_blocks) {
+                        for (unsigned i = 0; i < 12; i++)
+                            if (old.i_block[i] &&
+                                e2_free_data_block(g_ext2, old.i_block[i]) != 0) {
+                                rc = -5;
+                                break;
+                            }
+                    }
+                    if (rc == 0)
+                        rc = e2_free_inode_number(g_ext2, fh->inode_no);
+                }
+            }
+            if (rc != 0)
+                klogprintf("ext2: could not reclaim unlinked inode %u (%d); fsck required\n",
+                           fh->inode_no, rc);
+        }
+        kfree(fh);
+    }
     if (file->path)
         kfree((void *)file->path);
     kfree(file);
@@ -1347,6 +1490,169 @@ static int ext2_link(const char *oldpath, const char *newpath) {
     return 0;
 }
 
+static int e2_split_parent(const char *path, char *rel, char *parent, char *base) {
+    char *slash;
+    if (!path || e2_relpath(path, rel, 512) != 0)
+        return -36;
+    strcpy(parent, rel);
+    slash = strrchr(parent, '/');
+    if (!slash || !slash[1] || strlen(slash + 1) >= 256)
+        return -22;
+    strcpy(base, slash + 1);
+    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
+        return -22;
+    if (slash == parent)
+        parent[1] = 0;
+    else
+        *slash = 0;
+    return 0;
+}
+
+static int ext2_unlink(const char *path) {
+    char rel[512], parent[512], base[256];
+    struct ext2_inode dir, inode;
+    uint32_t dir_ino, ino, removed_ino;
+    int rc = e2_split_parent(path, rel, parent, base);
+    if (!g_ext2 || rc != 0)
+        return rc ? rc : -5;
+    if (e2_walk(g_ext2, parent, &dir_ino, &dir) != 0)
+        return -3;
+    if ((dir.i_mode & 0xF000u) != S_IFDIR)
+        return -20;
+    if (dir.i_flags & 0x1000u)
+        return -95;
+    rc = e2_dir_lookup(g_ext2, &dir, base, &ino, NULL);
+    if (rc != 0)
+        return rc == -1 ? -3 : -5;
+    if (e2_read_inode(g_ext2, ino, &inode) != 0)
+        return -5;
+    if ((inode.i_mode & 0xF000u) == S_IFDIR)
+        return -21;
+    if ((inode.i_mode & 0xF000u) != S_IFREG &&
+        (inode.i_mode & 0xF000u) != S_IFLNK)
+        return -95; /* Do not detach types this driver cannot reclaim. */
+    if (!inode.i_links_count)
+        return -5;
+    if (inode.i_links_count == 1 && (inode.i_mode & 0xF000u) == S_IFLNK) {
+        /* Fast symlinks store their target bytes in i_block. Treating those
+         * bytes as block numbers can free unrelated filesystem blocks.
+         * Do not detach a block-backed link with unsupported indirect blocks
+         * or external xattrs: this unlink path cannot safely reclaim them. */
+        if (inode.i_file_acl)
+            return -95;
+        if (!inode.i_blocks) {
+            if (inode.i_size > sizeof(inode.i_block))
+                return -5;
+        } else if (inode.i_block[12] || inode.i_block[13] || inode.i_block[14]) {
+            return -95;
+        }
+    }
+
+    if (inode.i_links_count == 1 && e2_inode_has_open_files(ino)) {
+        /* Remove the name but keep the inode allocated until the last open
+         * file/VMA is released. An interrupted or failed update can leak an
+         * orphan, but must never recycle blocks still used by a descriptor. */
+        rc = e2_dir_remove(g_ext2, &dir, base, &removed_ino);
+        if (rc != 0)
+            return rc;
+        if (removed_ino != ino)
+            return -5;
+        inode.i_links_count = 0;
+        if (e2_write_inode(g_ext2, ino, &inode) != 0)
+            return -5;
+        e2_mark_open_unlinked(ino);
+        return 0;
+    }
+
+    if (inode.i_links_count == 1 && (inode.i_mode & 0xF000u) == S_IFREG) {
+        struct ext2_file_handle fh = { .inode_no = ino, .inode = inode };
+        struct fs_file file = { .driver_private = &fh };
+        rc = ext2_ftruncate(&file, 0);
+        if (rc != 0)
+            return rc;
+        inode = fh.inode;
+    }
+
+    rc = e2_dir_remove(g_ext2, &dir, base, &removed_ino);
+    if (rc != 0)
+        return rc;
+    if (removed_ino != ino)
+        return -5;
+
+    if (inode.i_links_count > 1) {
+        inode.i_links_count--;
+        return e2_write_inode(g_ext2, ino, &inode) == 0 ? 0 : -5;
+    }
+    if ((inode.i_mode & 0xF000u) == S_IFLNK && inode.i_blocks) {
+        for (unsigned i = 0; i < 12; i++)
+            if (inode.i_block[i] &&
+                e2_free_data_block(g_ext2, inode.i_block[i]) != 0)
+                return -5;
+    } else if ((inode.i_mode & 0xF000u) != S_IFREG &&
+               (inode.i_mode & 0xF000u) != S_IFLNK) {
+        return -95;
+    }
+    memset(&inode, 0, sizeof(inode));
+    if (e2_write_inode(g_ext2, ino, &inode) != 0 ||
+        e2_free_inode_number(g_ext2, ino) != 0)
+        return -5;
+    return 0;
+}
+
+static int ext2_rename(const char *oldpath, const char *newpath) {
+    char oldrel[512], oldparent[512], oldbase[256];
+    char newrel[512], newparent[512], newbase[256];
+    struct ext2_inode olddir, newdir, inode;
+    uint32_t olddir_ino, newdir_ino, ino, existing, removed_ino;
+    uint8_t type;
+    int rc;
+
+    if (!g_ext2)
+        return -5;
+    rc = e2_split_parent(oldpath, oldrel, oldparent, oldbase);
+    if (rc != 0)
+        return rc;
+    rc = e2_split_parent(newpath, newrel, newparent, newbase);
+    if (rc != 0)
+        return rc;
+    if (strcmp(oldrel, newrel) == 0)
+        return 0;
+    if (e2_walk(g_ext2, oldparent, &olddir_ino, &olddir) != 0 ||
+        e2_walk(g_ext2, newparent, &newdir_ino, &newdir) != 0)
+        return -2;
+    if ((olddir.i_mode & 0xF000u) != S_IFDIR ||
+        (newdir.i_mode & 0xF000u) != S_IFDIR)
+        return -20;
+    if (newdir.i_flags & 0x1000u)
+        return -95;
+    rc = e2_dir_lookup(g_ext2, &olddir, oldbase, &ino, &type);
+    if (rc != 0)
+        return rc == -1 ? -2 : -5;
+    if (e2_read_inode(g_ext2, ino, &inode) != 0)
+        return -5;
+    if ((inode.i_mode & 0xF000u) == S_IFDIR)
+        return -95;
+    rc = e2_dir_lookup(g_ext2, &newdir, newbase, &existing, NULL);
+    if (rc == 0) {
+        if (existing == ino)
+            return 0;
+        rc = ext2_unlink(newpath);
+        if (rc != 0)
+            return rc;
+    } else if (rc != -1) {
+        return -5;
+    }
+    rc = e2_dir_add(g_ext2, newdir_ino, &newdir, newbase, ino, type);
+    if (rc != 0)
+        return (newdir.i_flags & 0x1000u) ? -95 : -5;
+    rc = e2_dir_remove(g_ext2, &olddir, oldbase, &removed_ino);
+    if (rc != 0 || removed_ino != ino) {
+        (void)e2_dir_remove(g_ext2, &newdir, newbase, NULL);
+        return -5;
+    }
+    return 0;
+}
+
 static int ext2_create(const char *path, struct fs_file **out_file) {
     char rel[512], parent[512], base[256];
     char *slash;
@@ -1400,13 +1706,9 @@ static int ext2_create(const char *path, struct fs_file **out_file) {
         return -1;
     if (e2_dir_add(g_ext2, pino, &pino_i, base, nino, EXT2_FT_REG_FILE) != 0)
         return -1;
-    {
-        struct fs_file *tmp = NULL;
-        int rc = ext2_open(path, out_file ? out_file : &tmp);
-        if (!out_file && tmp)
-            ext2_release(tmp);
-        return rc;
-    }
+    if (out_file)
+        return ext2_open_inode(path, nino, &ni, out_file);
+    return 0;
 }
 
 /* Short links live in the inode; longer targets use direct data blocks. */
@@ -1660,6 +1962,37 @@ int ext2_fchown_file(struct fs_file *file, uint32_t uid, uint32_t gid) {
     return e2_write_inode(g_ext2, fh->inode_no, &fh->inode) == 0 ? 0 : -5;
 }
 
+int ext2_sync_mount(void) {
+    uint8_t raw[1024];
+
+    if (!g_ext2)
+        return 0;
+    /* No superblock or device write is needed for an untouched mount. */
+    if (!g_ext2->write_started)
+        return 0;
+    if (g_ext2->image) {
+        if (g_ext2->img_size < 2048)
+            return -5;
+        /* Preserve the unmodelled superblock bytes in the memory image. */
+        memcpy((uint8_t *)g_ext2->image + 1024, &g_ext2->sb, sizeof(g_ext2->sb));
+        return 0;
+    }
+    if (g_ext2->device_id < 0 ||
+        disk_read_sectors(g_ext2->device_id, g_ext2->start_lba + 2, raw, 2) != 0)
+        return -5;
+
+    memcpy(raw, &g_ext2->sb, sizeof(g_ext2->sb));
+    if (disk_write_sectors(g_ext2->device_id, g_ext2->start_lba + 2, raw, 2) != 0)
+        return -5;
+    return disk_flush(g_ext2->device_id);
+}
+
+static int ext2_sync(struct fs_file *file) {
+    if (ext2_refresh_file(file) != 0)
+        return -5;
+    return ext2_sync_mount();
+}
+
 int ext2_fill_stat(struct fs_file *file, struct stat *st) {
     struct ext2_file_handle *fh;
     if (!st || ext2_refresh_file(file) != 0)
@@ -1669,7 +2002,7 @@ int ext2_fill_stat(struct fs_file *file, struct stat *st) {
     st->st_mode = fh->inode.i_mode;
     st->st_uid = e2_inode_uid(g_ext2, &fh->inode);
     st->st_gid = e2_inode_gid(g_ext2, &fh->inode);
-    st->st_nlink = fh->inode.i_links_count ? fh->inode.i_links_count : 1;
+    st->st_nlink = fh->inode.i_links_count;
     st->st_size = fh->inode.i_size;
     st->st_ino = fh->inode_no;
     return 0;
@@ -1729,21 +2062,15 @@ int ext2_probe_and_mount_geom(int device_id, uint32_t start_lba, uint32_t sector
 void ext2_unmount_cleanup(void) {
     if (!g_ext2)
         return;
-    if (g_ext2->image && g_ext2->img_size >= 2048) {
-        /* Preserve unmodelled superblock fields just as for a disk mount. */
-        memcpy((uint8_t *)g_ext2->image + 1024, &g_ext2->sb, sizeof(g_ext2->sb));
-    } else if (!g_ext2->image && g_ext2->device_id >= 0) {
-        uint8_t raw[1024];
-        /* The in-memory struct covers only the first part of the superblock.
-         * Preserve feature flags, UUID and all other fields we do not model. */
-        if (disk_read_sectors(g_ext2->device_id, g_ext2->start_lba + 2, raw, 2) == 0) {
-            memcpy(raw, &g_ext2->sb, sizeof(g_ext2->sb));
-            if (disk_write_sectors(g_ext2->device_id, g_ext2->start_lba + 2, raw, 2) != 0)
-                klogprintf("ext2: failed to write superblock on unmount\n");
-        } else {
-            klogprintf("ext2: failed to read superblock on unmount; not writing\n");
-        }
+    if (ext2_has_open_files()) {
+        klogprintf("ext2: refusing cleanup with open files\n");
+        return;
     }
+    /* Untouched mounts remain byte-identical; changed disk mounts require
+     * both superblock writeback and a device flush. The current cleanup API
+     * cannot return an error to umount, so explicitly report failures. */
+    if (ext2_sync_mount() != 0)
+        klogprintf("ext2: writeback or flush failed on unmount\n");
     kfree(g_ext2);
     g_ext2 = NULL;
     ext2_driver.driver_data = NULL;
@@ -1751,6 +2078,59 @@ void ext2_unmount_cleanup(void) {
 
 struct fs_driver *ext2_get_driver(void) {
     return &ext2_driver;
+}
+
+static int e2_is_power_of(uint32_t n, uint32_t base) {
+    if (!n) return 0;
+    while (n % base == 0) n /= base;
+    return n == 1;
+}
+
+int ext2_statfs(struct ext2_statfs_info *out) {
+    struct ext2_mount *m = g_ext2;
+    if (!m || !out) return -1;
+
+    uint64_t overhead = m->sb.s_first_data_block;
+    uint32_t per_block = m->block_size / sizeof(struct ext2_group_desc);
+    uint32_t descriptor_blocks = (m->groups + per_block - 1) / per_block;
+    uint32_t inode_table_blocks =
+        (uint32_t)(((uint64_t)m->inodes_per_group * m->inode_size +
+                    m->block_size - 1) / m->block_size);
+    overhead += (uint64_t)m->groups * (2u + inode_table_blocks);
+    for (uint32_t i = 0; i < m->groups; i++) {
+        int has_super = !(m->ro_compat & 1u) || i == 0 || i == 1 ||
+                        e2_is_power_of(i, 3) || e2_is_power_of(i, 5) ||
+                        e2_is_power_of(i, 7);
+        if (has_super) overhead += 1u + descriptor_blocks;
+    }
+    if (overhead > m->sb.s_blocks_count) return -1;
+
+    /* Group descriptors are authoritative even after an unclean shutdown.
+     * Read each descriptor block once rather than once per group. */
+    uint8_t *block = kmalloc(m->block_size);
+    if (!block) return -1;
+    uint64_t free_blocks = 0, free_inodes = 0;
+    for (uint32_t b = 0; b < descriptor_blocks; b++) {
+        if (e2_bread(m, m->sb.s_first_data_block + 1u + b, block) != 0) {
+            kfree(block);
+            return -1;
+        }
+        for (uint32_t j = 0; j < per_block && b * per_block + j < m->groups; j++) {
+            struct ext2_group_desc gd;
+            memcpy(&gd, block + j * sizeof(gd), sizeof(gd));
+            free_blocks += gd.bg_free_blocks_count;
+            free_inodes += gd.bg_free_inodes_count;
+        }
+    }
+    kfree(block);
+    out->blocks = m->sb.s_blocks_count - overhead;
+    out->free_blocks = free_blocks;
+    out->available_blocks = free_blocks > m->sb.s_r_blocks_count ?
+        free_blocks - m->sb.s_r_blocks_count : 0;
+    out->files = m->sb.s_inodes_count;
+    out->free_files = free_inodes;
+    out->block_size = m->block_size;
+    return 0;
 }
 
 void ext2_ls_root(void) { }
@@ -1772,6 +2152,9 @@ int ext2_register(void) {
     ext2_ops.release = ext2_release;
     ext2_ops.chmod = ext2_chmod;
     ext2_ops.link = ext2_link;
+    ext2_ops.rename = ext2_rename;
+    ext2_ops.unlink = ext2_unlink;
+    ext2_ops.sync = ext2_sync;
     ext2_driver.ops = &ext2_ops;
     ext2_driver.driver_data = NULL;
     return fs_register_driver(&ext2_driver);

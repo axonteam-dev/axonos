@@ -36,10 +36,11 @@ def build_image(workdir, kernel, test_fork):
         check=True, stdout=subprocess.DEVNULL,
     )
     (boot / "kernel").write_bytes(kernel.read_bytes())
+    (boot / "initfs.sfs").write_bytes((ROOT / "build/axonos.sfs").read_bytes())
     (boot / "grub/grub.cfg").write_text(
         'set timeout=0\nmenuentry "high-memory test" {\n'
-        ' multiboot2 /boot/kernel axon.init=systemd\n'
-        ' module2 /boot/initfs.sfs initfs\n}\n'
+        ' linux /boot/kernel axon.init=systemd\n'
+        ' initrd /boot/initfs.sfs\n}\n'
     )
     image = workdir / "test.iso"
     subprocess.run(

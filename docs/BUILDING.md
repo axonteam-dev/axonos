@@ -80,6 +80,12 @@ to this cache still creates the archive once. To deliberately regenerate it,
 run `REBUILD_INITFS=1 make iso`. The cache is verified before use; changing
 `GLIBC_ROOTFS` or its contents also triggers a rebuild.
 
+To update an installed system's kernel without reinstalling, rebuild the live ISO,
+boot it, and run `axon-update-kernel /dev/sda1` as root for a BIOS install or
+`axon-update-kernel /dev/sda2` for a UEFI install. The helper copies `/boot/axon`
+from the live CD to the installed root partition and keeps a timestamped backup
+in `/boot`; it does not repartition or format the disk.
+
 To observe the kernel and active text console in a terminal without a QEMU
 monitor or attached host disk, run `make run-serial QEMU_ACCEL=`. The console
 mirrors output to COM1; it is not yet a serial login or a general capture of
@@ -111,19 +117,31 @@ builds an ISO, and uploads artifacts. It does not publish releases or claim a
 successful guest boot. `make test-boot` is an optional local QEMU smoke test;
 its default milestone only confirms that loading the OpenRC executable began.
 
-### XFCE software-rendering defaults
+### Console LiveCD and disk installer
 
-`make iso` prepares lightweight XFCE defaults automatically: xfwm4 compositing
-and GTK animations are off for fresh profiles, appropriate for the current
-fbdev/ShadowFB Xorg path. Existing choices in cached system configuration and
-user homes are preserved; users can re-enable effects in XFCE settings.
-No accessibility services, session components or autostart applications are
-disabled. System font and icon caches are generated inside the staging root
-with its own tools before packing, not on the host's filesystem or at login.
-Cache-generation errors fail the build.
+The Debian Trixie LiveCD is built as a console-only system. Before packing,
+`tools/slim-live-rootfs.sh` purges desktop environments, X11/Wayland libraries,
+graphical login managers, and non-console fonts, then verifies that the package
+manager, locales, GRUB, filesystem tools, `dialog`, and the console font remain.
+To include the change in an image, rebuild with `REBUILD_INITFS=1 make iso`.
 
-Checks: `python3 tools/test-xfce-performance.py`. For a prepared Debian staging
-root, `python3 tools/test-xfce-performance-sandbox.py ROOTFS` verifies the actual
-xfconf defaults and user overrides in a read-only bubblewrap sandbox. These
-are configuration checks, not measurements of AxonOS desktop startup or FPS.
-Existing ISO/initfs files do not acquire these defaults until rebuilt.
+Run `axon-install-tui` as root from the LiveCD. It offers English/Russian
+installer text, a Debian system locale, an HTTP(S) Trixie mirror and optional
+proxy, optional services/packages, and an optional desktop environment (the
+default is console-only). APT indexes are refreshed from the selected mirror
+before installation. Guided partitioning erases the selected whole disk;
+custom partitioning assigns existing partitions and leaves unselected
+partitions untouched. Linux system/data filesystems are ext2 and UEFI uses
+FAT32. Custom mount assignments are limited to `/home`, `/var`, `/opt`, `/srv`,
+and `/usr`; retained data partitions must already be ext2. The guided mode
+creates only root plus an EFI system partition when booted in UEFI mode.
+
+The installer displays the source and destination of every copied path. Review
+its final summary carefully: it is a destructive disk installer, and guided
+mode replaces the target disk's partition table.
+
+Focused checks: `python3 tools/test-slim-live-rootfs.py`,
+`python3 tools/test-axon-installer-tui.py`, and
+`python3 tools/test-axon-installer-flow.py`. The installer flow test uses fake
+devices in a disposable chroot; it is not a hardware or filesystem durability
+test. Existing ISO/initfs files do not gain these changes until rebuilt.

@@ -16,7 +16,8 @@ HERE = Path(__file__).resolve().parent
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kernel", type=Path, default=ROOT / "build/axonos.elf")
+    parser.add_argument("--kernel", type=Path, default=ROOT / "build/axon",
+                        help="Linux x86 boot-protocol image (default: build/axon)")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--cpus", type=int, default=1,
                         help="visible QEMU vCPUs (default: 1)")
@@ -40,10 +41,11 @@ def main():
                         "-noappend", "-comp", "gzip", "-processors", "1"],
                        check=True, stdout=subprocess.DEVNULL)
         shutil.copyfile(args.kernel, boot / "kernel")
+        shutil.copyfile(ROOT / "build/axonos.sfs", boot / "initfs.sfs")
         (boot / "grub/grub.cfg").write_text(
             'set timeout=0\nmenuentry "shared anon lab" {\n'
-            ' multiboot2 /boot/kernel axon.init=systemd\n'
-            ' module2 /boot/initfs.sfs initfs\n}\n')
+            ' linux /boot/kernel axon.init=systemd\n'
+            ' initrd /boot/initfs.sfs\n}\n')
         subprocess.run(["grub-mkrescue", "-o", str(out / "test.iso"), str(out / "iso")],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         proc = subprocess.Popen(

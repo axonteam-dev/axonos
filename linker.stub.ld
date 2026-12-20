@@ -11,10 +11,6 @@ SECTIONS
 {
     . = 0x8000000;
 
-    .multiboot2 : {
-        *(.multiboot2)
-    } :text
-
     .text : {
         *(.text .text.*)
     } :text

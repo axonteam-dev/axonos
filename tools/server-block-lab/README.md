@@ -1,9 +1,9 @@
 # Disposable QEMU block-device probe
 
-Run against a locally built Multiboot2 kernel:
+Run against a locally built Linux x86 boot-protocol image:
 
 ```sh
-python3 tools/server-block-lab/run.py --kernel /tmp/opencode/axonos-server-safety-build/axonos.elf
+python3 tools/server-block-lab/run.py --kernel build/axon
 ```
 
 Requires a C compiler, `mksquashfs`, `grub-mkrescue`, and QEMU. The script

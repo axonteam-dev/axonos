@@ -14,17 +14,14 @@
 #define LINUX_BOOTPARAM_OFF_RAMDISK_SZ  0x21cu
 #define LINUX_BOOTPARAM_OFF_EXT_RD_IMG  0x0c0u
 #define LINUX_BOOTPARAM_OFF_EXT_RD_SZ   0x0c4u
+#define LINUX_BOOTPARAM_OFF_ACPI_RSDP   0x070u
+#define LINUX_BOOTPARAM_OFF_CMDLINE     0x228u
+#define LINUX_BOOTPARAM_OFF_EXT_CMDLINE 0x0c8u
 
-/* Smallest buffer Linux bootloaders use for boot_params; shim uses the same size. */
+/* Size of the Linux x86 boot_params zeropage. */
 #define LINUX_BOOTPARAM_MIN_SIZE 4096u
 
-/* Historical kzip low reloc window (kept for heap floor when no initrd).
- * Large SquashFS images are now parked under top-of-RAM by boot/kzip_stub.c
- * before the payload ELF is loaded — do not assume modules live here. */
-#define AXON_MB2_MODULE_RELOC_BASE 0x02000000u
-#define AXON_MB2_MODULE_RELOC_CEIL 0x05000000u
-
-/* Max initrd size from GRUB module2 / mb2_linux_shim (was 512 MiB — too small for large initfs). */
+/* Maximum supported initrd size. */
 #define AXON_INITRD_SIZE_MAX ((uint64_t)(2048u * 1024u * 1024u))
 
 /* Return the physical initrd start and size if HdrS is present and size != 0. */

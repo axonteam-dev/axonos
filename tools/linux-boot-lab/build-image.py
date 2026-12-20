@@ -13,14 +13,14 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 LAB = Path(__file__).resolve().parent
 AUDITED = {
-    "build/boot/kzip_stub.c.o": "18e62fc07d639a962dcc68607b2dd60732f5e232fa90fbe37bf6f7933a11f00a",
-    "build/mem/bootmem.c.o": "e3143e3b225ad9960d9722a84101020a96c9b16514c470785fd12eb15a550983",
-    "build/boot/multiboot.asm.o": "2ac4f2ab302b39c607d1f8e4d2ae61cf26ddc4ac993b673cc22cda7ab5c29500",
-    "linker.stub.ld": "b61996510699fd937ec0ff526f1a22a66de63cc05e65a015ed78857419041381",
+    "build/boot/kzip_stub.c.o": "6454039b343de70a263cdbf96f63d324cabf058adfcdb70616819905727b6141",
+    "build/mem/bootmem.c.o": "fe6900b9d337207c18eb6a99cd5ae932b772304126a84b84bf653caa8482353d",
+    "build/boot/linux_stub.asm.o": "884e847ab7dcd3feccf1805466331a37f76a3ed890f3852133e60af2b0b3eb67",
+    "linker.stub.ld": "ebf617fdb49b71a787a8617ef4e65483ee882db63dca50247b023a5ad3140063",
 }
 INPUTS = {
-    "mem/bootmem.c": "4b3472f588b1efa75b4d7dd98beb1f25c59b2e01ff61d51e5fde0a7caf0e2d3c",
-    "inc/bootmem.h": "8058a3d79446b1bede6bef279ba015af4de0935de40fc6e26a95cae50fd81900",
+    "mem/bootmem.c": "771071ced627bea594f966ac259b233acb420c149ed667f1047dafea0210ed3e",
+    "inc/bootmem.h": "c127ef6e2378be29c41157f631f6b70ae1a16bcfd2bfbdafeb238bbb90d17fd7",
     "inc/paging.h": "e08da6440ace98698f63627c72162834dfe58ba03b2bbb063789015031708fe1",
 }
 
@@ -134,7 +134,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix=".linux-image-", dir=output.parent) as tmp:
         d = Path(tmp)
         run("ld", "-m", "elf_x86_64", "-z", "noexecstack", "-T", "linker.stub.ld",
-            "-o", str(d / "relinked.elf"), str(build / "boot/multiboot.asm.o"),
+            "-o", str(d / "relinked.elf"), str(build / "boot/linux_stub.asm.o"),
             str(build / "boot/kzip_stub.c.o"), str(build / "mem/bootmem.c.o"),
             str(build / "payload_blob.o"), cwd=ROOT)
         if (d / "relinked.elf").read_bytes() != stub:

@@ -159,7 +159,7 @@ void smp_early_init(void) {
         smp_ncpus = n;
 }
 
-void smp_init(uint32_t mb_magic, uint64_t mb_info) {
+void smp_init(uint64_t linux_boot_params_phys) {
         smp_early_init();
         kprintf("SMP: CPUID.1 EBX[23:16] (often wrong on QEMU/VMs) -> %d logical\n", smp_ncpus);
 
@@ -168,7 +168,7 @@ void smp_init(uint32_t mb_magic, uint64_t mb_info) {
         uint8_t bsp_guess = (uint8_t)((b >> 24) & 0xffu);
         int n = 0;
         uint8_t map[SMP_MAX_CPUS];
-        if (smp_madt_enumerate(bsp_guess, &n, map, mb_magic, mb_info) == 0 && n >= 1 &&
+        if (smp_madt_enumerate(bsp_guess, &n, map, linux_boot_params_phys) == 0 && n >= 1 &&
             n <= SMP_MAX_CPUS) {
                 smp_ncpus = n;
                 memcpy(smp_apic_per_cpu, map, (size_t)n);
@@ -177,13 +177,13 @@ void smp_init(uint32_t mb_magic, uint64_t mb_info) {
         }
 }
 
-void smp_finalize_topology(uint32_t multiboot_magic, uint64_t multiboot_info_ptr) {
+void smp_finalize_topology(uint64_t linux_boot_params_phys) {
         if (!apic_is_initialized())
                 return;
         uint8_t bsp = (uint8_t)(apic_local_apic_id() & 0xFFu);
         int n = 0;
         uint8_t map[SMP_MAX_CPUS];
-        if (smp_madt_enumerate(bsp, &n, map, multiboot_magic, multiboot_info_ptr) != 0) {
+        if (smp_madt_enumerate(bsp, &n, map, linux_boot_params_phys) != 0) {
                 if (!smp_topology_from_madt)
                         klogprintf("SMP: MADT not used (sequential APIC guess vs BSP apic %u)\n",
                                    (unsigned)bsp);

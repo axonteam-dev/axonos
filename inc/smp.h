@@ -19,10 +19,10 @@
 #define SMP_DIAG_MAGIC_LM   0xDEAD0044u
 
 void smp_early_init(void);
-/* mb_*: used to parse ACPI MADT before LAPIC is up (real CPU count vs wrong CPUID.1 EBX[23:16]). */
-void smp_init(uint32_t multiboot_magic, uint64_t multiboot_info_ptr);
+/* Parse ACPI MADT before LAPIC is up (real CPU count vs wrong CPUID.1 EBX[23:16]). */
+void smp_init(uint64_t linux_boot_params_phys);
 /* After apic_init(): re-read CPU count + APIC IDs from ACPI MADT if present. Call before thread_init(). */
-void smp_finalize_topology(uint32_t multiboot_magic, uint64_t multiboot_info_ptr);
+void smp_finalize_topology(uint64_t linux_boot_params_phys);
 int smp_cpu_count(void);
 /* True only when the boot policy cannot start a second CPU. */
 int smp_single_cpu_execution(void);

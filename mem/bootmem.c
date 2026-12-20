@@ -1,8 +1,6 @@
 #include <bootmem.h>
 #include <paging.h>
 
-#define MB2_MAGIC 0x36d76289u
-#define MB2_MAX_SIZE (64u * 1024u * 1024u)
 
 static uint32_t read32(const uint8_t *p)
 {
@@ -82,6 +80,66 @@ int bootmem_from_linux_e820(struct bootmem *map, const void *params,
     return map->count ? 0 : -1;
 }
 
+int bootmem_from_linux_bootparams(struct bootmem *map, const void *params,
+                                  size_t params_size, uint64_t limit)
+{
+    const uint8_t *p = (const uint8_t *)params;
+    uint64_t cmd, rd, rd_size, fb, fb_size;
+    size_t cmd_len = 0;
+    if (!p || params_size < 4096 ||
+        read32(p + 0x202) != 0x53726448u ||
+        read64(p + 0x250) || read32(p + 0xc8))
+        return -1;
+    if (bootmem_from_linux_e820(map, p, params_size, limit) != 0)
+        return -1;
+
+    uintptr_t params_pa = (uintptr_t)p;
+    if (bootmem_reserve(map, params_pa, (uint64_t)params_pa + 4096) != 0)
+        return -1;
+
+    cmd = read32(p + 0x228);
+    if (!cmd || cmd > UINT64_MAX - 2048)
+        return -1;
+    const char *line = (const char *)(uintptr_t)cmd;
+    while (cmd_len < 2048 && line[cmd_len])
+        cmd_len++;
+    if (cmd_len == 2048 ||
+        bootmem_reserve(map, cmd, cmd + cmd_len + 1) != 0)
+        return -1;
+
+    rd = (uint64_t)read32(p + 0x218) | ((uint64_t)read32(p + 0xc0) << 32);
+    rd_size = (uint64_t)read32(p + 0x21c) | ((uint64_t)read32(p + 0xc4) << 32);
+    if (rd_size) {
+        if (!rd || rd_size > 2ULL * 1024 * 1024 * 1024 ||
+            rd_size > UINT64_MAX - rd ||
+            bootmem_reserve(map, rd, rd + rd_size) != 0)
+            return -1;
+    }
+
+    uint32_t efi_map = read32(p + 0x1d0);
+    uint32_t efi_map_size = read32(p + 0x1d4);
+    if (efi_map_size &&
+        (!efi_map || bootmem_reserve(map, efi_map,
+                                     (uint64_t)efi_map + efi_map_size) != 0))
+        return -1;
+
+    if (p[0x0f] == 0x23 || p[0x0f] == 0x70) {
+        fb = read32(p + 0x18);
+        if (read32(p + 0x36) & 2u)
+            fb |= (uint64_t)read32(p + 0x3a) << 32;
+        fb_size = p[0x0f] == 0x70 && read32(p + 0x1c)
+                ? read32(p + 0x1c)
+                : (uint64_t)(p[0x24] | (uint16_t)p[0x25] << 8) *
+                  (p[0x14] | (uint16_t)p[0x15] << 8);
+        if (!fb || !fb_size || fb_size > UINT64_MAX - fb ||
+            bootmem_reserve(map, fb, fb + fb_size) != 0)
+            return -1;
+    }
+    if (bootmem_reserve(map, 0xb8000, 0xb9000) != 0)
+        return -1;
+    return 0;
+}
+
 int bootmem_reserve(struct bootmem *map, uint64_t start, uint64_t end)
 {
     if (!map || end < start) return -1;
@@ -136,95 +194,6 @@ uint64_t bootmem_free_bytes(const struct bootmem *map, uint64_t start, uint64_t 
         if (hi > lo) total += hi - lo;
     }
     return total;
-}
-
-static int from_multiboot(struct bootmem *map, uint32_t magic, const void *info,
-                          uint64_t limit, uint32_t except_module)
-{
-    const uint8_t *p = (const uint8_t *)info;
-    uint32_t total, mmap_off = 0, mmap_size = 0, entry_size = 0;
-    int ended = 0;
-
-    if (!map || !p || magic != MB2_MAGIC || !limit ||
-        (limit & (PAGE_SIZE_4K - 1u)) || limit > UINT64_MAX - PAGE_SIZE_4K)
-        return -1;
-    map->count = 0;
-    map->limit = limit;
-    total = read32(p);
-    if (total < 16 || total > MB2_MAX_SIZE || (total & 7u)) return -1;
-
-    /* Validate the entire tag stream before trusting any of its reservations. */
-    for (uint32_t off = 8; off <= total - 8;) {
-        uint32_t type = read32(p + off), size = read32(p + off + 4);
-        if (size < 8 || size > total - off) return -1;
-        if (type == 0) {
-            if (size != 8 || off + 8 != total) return -1;
-            ended = 1;
-            break;
-        }
-        if (type == 6) {
-            if (mmap_off || size < 16) return -1;
-            entry_size = read32(p + off + 8);
-            if (entry_size < 24 || read32(p + off + 12) != 0 ||
-                (size - 16u) % entry_size) return -1;
-            mmap_off = off;
-            mmap_size = size;
-        } else if (type == 3) {
-            if (size < 16 || read32(p + off + 12) <= read32(p + off + 8))
-                return -1;
-        } else if (type == 8 && size < 32) {
-            return -1;
-        } else if (type == 18) {
-            /* EFI boot services still own memory: an E820 map is not enough. */
-            return -1;
-        }
-        off += (size + 7u) & ~7u;
-    }
-    if (!ended || !mmap_off) return -1;
-
-    /* First union all type-1 ranges, then subtract every non-type-1 entry.
-     * Firmware maps are not required to be sorted or free of overlaps. */
-    for (uint32_t e = mmap_off + 16; e < mmap_off + mmap_size; e += entry_size) {
-        uint64_t base = read64(p + e), len = read64(p + e + 8);
-        if (len > UINT64_MAX - base) return -1;
-        if (read32(p + e + 16) == 1 && add_usable(map, base, base + len) != 0)
-            return -1;
-    }
-    for (uint32_t e = mmap_off + 16; e < mmap_off + mmap_size; e += entry_size) {
-        uint64_t base = read64(p + e), len = read64(p + e + 8);
-        if (read32(p + e + 16) != 1 && bootmem_reserve(map, base, base + len) != 0)
-            return -1;
-    }
-    for (uint32_t off = 8; off < total - 8;) {
-        uint32_t type = read32(p + off), size = read32(p + off + 4);
-        if (type == 3 && off != except_module) {
-            if (bootmem_reserve(map, read32(p + off + 8), read32(p + off + 12)) != 0)
-                return -1;
-        } else if (type == 8) {
-            uint64_t base = read64(p + off + 8);
-            uint64_t bytes = (uint64_t)read32(p + off + 16) * read32(p + off + 24);
-            if (bytes > UINT64_MAX - base || bootmem_reserve(map, base, base + bytes) != 0)
-                return -1;
-        }
-        off += (size + 7u) & ~7u;
-    }
-    if ((uintptr_t)p > ~(uintptr_t)0 - total ||
-        bootmem_reserve(map, (uintptr_t)p, (uintptr_t)p + total) != 0)
-        return -1;
-    return map->count ? 0 : -1;
-}
-
-int bootmem_from_multiboot(struct bootmem *map, uint32_t magic,
-                           const void *info, uint64_t limit)
-{
-    return from_multiboot(map, magic, info, limit, UINT32_MAX);
-}
-
-int bootmem_from_multiboot_except_module(struct bootmem *map, uint32_t magic,
-                                         const void *info, uint64_t limit,
-                                         uint32_t module_offset)
-{
-    return from_multiboot(map, magic, info, limit, module_offset);
 }
 
 int bootmem_find_topdown(const struct bootmem *map, uint64_t size,

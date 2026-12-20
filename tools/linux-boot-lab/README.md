@@ -1,10 +1,9 @@
-# Linux-to-Multiboot2 bridge
+# Linux x86 boot protocol
 
 The standard `build/axonos.iso` now boots only through GRUB `linux` +
-`initrd`; the Multiboot menu entry is gone. `tools/build-glibc-iso.sh`
-builds `/boot/axon` with `build-image.py` and packages it with
-`/boot/initfs.sfs`. The bridge still converts Linux `boot_params` into an
-internal Multiboot2 handoff for the audited stub.
+`initrd`; its Multiboot menu entry and internal Multiboot2 handoff are gone.
+`tools/build-glibc-iso.sh` builds `/boot/axon` with `build-image.py` and
+packages the root filesystem as `/boot/initfs.sfs`.
 
 ## Standalone image builder
 
@@ -37,8 +36,7 @@ to establish boot progress. It does not assert systemd or completed boot.
 The image uses the 32-bit x86 Linux boot protocol. It has been tested with
 GRUB on BIOS and with the GRUB x86_64 EFI legacy loader in OVMF; that is not a
 general firmware, Secure Boot, or real-hardware guarantee. GRUB uses `linux`
-and `initrd`, but the audited stub still receives a Multiboot2-compatible
-handoff internally.
+and `initrd`; AxonOS receives Linux `boot_params` directly.
 
 ## Current build runner
 
@@ -51,23 +49,23 @@ link command and object order as the makefile, and compares the ELF byte for
 byte. It locates the embedded LZ4 via ELF symbols and file-backed PT_LOAD,
 then compares its decompression to the current payload. ELF load ranges,
 including BSS, and the stub stack and `_end` are derived from the current ELF.
-Any mismatch aborts. The audited stub still uses Multiboot2 internally; GRUB
-loads the private bridge using `linux` and `initrd`, not `multiboot`.
+Any mismatch aborts. The current kernel is entered through Linux
+`boot_params`; the runner uses a private Linux-protocol image and supplies the
+real root filesystem with GRUB `initrd`.
 
 The runner retains its uniquely named private ISO and intermediate files under
-`/tmp/opencode/linux-current-*`, prints their path, and runs diskless BIOS QEMU:
-first a 512 MiB negative check, then 2 GiB with systemd as init. Success means
-the logged systemd PID 1 executed and forked, not that the system finished
-booting. The runner itself is a BIOS test; OVMF coverage is documented at the
-end of this file. Like the snapshot runner below, it only covers the audited
-early boot behavior and is not a general safety proof.
+`/tmp/opencode/linux-current-*`, prints their path, and runs diskless BIOS QEMU
+with 2 GiB. It checks Linux handoff, E820 reporting, initfs mounting and the
+`systemd-journald.service` startup message. A 512 MiB run is not a negative
+case: the current layout passes its handoff preflight there, and the large
+initfs makes that run slow under QEMU TCG. Host-side tests cover rejected E820
+and write-window layouts. The runner does not verify completion of systemd
+startup jobs or overall boot. It is a BIOS test; OVMF coverage is documented at
+the end of this file.
 
-The automated success markers require `QEMU_LOG_ENABLE` in the **current**
-payload. Without it, an `INCOMPLETE` result from missing serial markers does
-not mean the kernel hung; inspect the guest VGA display instead. For the
-current non-debug build, a separate 2 GiB BIOS QEMU run of the generated ISO
-showed systemd units and `Started systemd-journald.service` on VGA. This is
-not evidence that the entire boot completed.
+The runner's success markers are serial-visible startup messages. Passing
+proves that the initfs was mounted and systemd reported starting journald; it
+does not establish that later systemd units completed.
 
 Run `python3 tools/test-linux-boot.py` from the repository root. It builds a
 standalone Linux x86 boot-protocol image and private GRUB ISOs under
@@ -99,9 +97,11 @@ value alone does not imply an EFI handoff.
 
 The original probe deliberately ends with `HANDOFF_BLOCKED`. The separate
 `python3 tools/linux-boot-lab/run-kernel.py` experiment attempts a real
-handoff with **one SHA-256-pinned binary snapshot**, not arbitrary builds. It
-refuses changed stub, payload and bootmem inputs. It independently decompresses
-the embedded LZ4 and checks it equals the matching safe-initrd-lab payload.
+handoff with **one SHA-256-pinned legacy binary snapshot**, not the current
+Linux-only build. It follows the old internal Multiboot2 path and does not
+validate the current kernel. It refuses changed stub, payload and bootmem
+inputs. It independently decompresses the embedded LZ4 and checks it equals
+the matching safe-initrd-lab payload.
 The unrelated `build/axonos.payload.elf` need not match and is not substituted.
 The runner creates a private ISO containing the real `build/axonos.sfs`.
 It first checks that a low-memory QEMU instance is stopped before handoff, and

@@ -15,7 +15,7 @@ static uint32_t g_height = 0;
 static uint32_t g_pitch = 0;
 static uint32_t g_bpp = 0;
 static int g_enabled = 0;
-/* RGB field info (positions and sizes) from multiboot framebuffer tag (defaults XRGB8888) */
+/* RGB field info from Linux screen_info (defaults to XRGB8888). */
 static uint8_t g_rpos = 16, g_rsize = 8;
 static uint8_t g_gpos = 8, g_gsize = 8;
 static uint8_t g_bpos = 0, g_bsize = 8;
@@ -292,113 +292,71 @@ void vbe_clear_region(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t p
 	}
 }
 
-int vbe_init_from_multiboot(uint32_t multiboot_magic, uint64_t multiboot_info) {
-	// Only multiboot2 handled here; otherwise no framebuffer info
-	if (multiboot_magic != 0x36d76289u || multiboot_info == 0) return 0;
-	uint8_t *p = (uint8_t*)(uintptr_t)multiboot_info;
-	uint32_t total_size = *(uint32_t*)p;
-	klogprintf("vbe: multiboot total_size=%u\n", (unsigned)total_size);
-	if (total_size < 16 || total_size > (64u * 1024u * 1024u)) return 0;
+int vbe_init_from_linux_bootparams(uint64_t boot_params_phys)
+{
+	const uint8_t *p = (const uint8_t *)(uintptr_t)boot_params_phys;
+	if (!p || p[0x0f] != 0x70)
+		return 0;
 
-	uint32_t off = 8;
-	while (off + 8 <= total_size) {
-		uint32_t tag_type = *(uint32_t*)(p + off);
-		uint32_t tag_size = *(uint32_t*)(p + off + 4);
-		// debug each tag
-		//klogprintf("vbe: tag type=%u size=%u off=%u\n", (unsigned)tag_type, (unsigned)tag_size, (unsigned)off);
-		if (tag_size < 8) break;
-		if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size) break;
-		if (tag_type == 0) break;
+	uint64_t fb_addr = *(const uint32_t *)(p + 0x18);
+	if (*(const uint32_t *)(p + 0x36) & 2u)
+		fb_addr |= (uint64_t)*(const uint32_t *)(p + 0x3a) << 32;
+	uint32_t width = *(const uint16_t *)(p + 0x12);
+	uint32_t height = *(const uint16_t *)(p + 0x14);
+	uint32_t bpp = *(const uint16_t *)(p + 0x16);
+	uint32_t pitch = *(const uint16_t *)(p + 0x24);
+	uint8_t rpos = p[0x27], rsize = p[0x26];
+	uint8_t gpos = p[0x29], gsize = p[0x28];
+	uint8_t bpos = p[0x2b], bsize = p[0x2a];
 
-		if (tag_type == 8 && tag_size >= 32) { /* FRAMEBUFFER tag */
-			// layout: u64 addr; u32 pitch; u32 width; u32 height; u8 bpp; u8 type; u8 reserved[2]; ...
-			uint64_t fb_addr = *(uint64_t*)(p + off + 8);
-			uint32_t pitch = *(uint32_t*)(p + off + 16);
-			uint32_t width = *(uint32_t*)(p + off + 20);
-			uint32_t height = *(uint32_t*)(p + off + 24);
-			uint8_t bpp = *(uint8_t*)(p + off + 28);
-			uint8_t ftype = *(uint8_t*)(p + off + 29);
-
-			klogprintf("vbe: framebuffer tag found addr=0x%016llx pitch=%u width=%u height=%u bpp=%u\n",
-				(unsigned long long)fb_addr, (unsigned)pitch, (unsigned)width, (unsigned)height, (unsigned)bpp);
-
-			/* GRUB/multiboot may advertise 0xB8000 (VGA text cell memory) as a "framebuffer".
-			   vbefb would steal kprintf from the text driver and QEMU's text console stops updating. */
-			if (fb_addr == 0xB8000ULL || fb_addr == 0xB0000ULL) {
-				klogprintf("vbe: ignoring legacy VGA text/MDA phys addr, not a linear FB\n");
-				off += (tag_size + 7) & ~7u;
-				continue;
-			}
-
-			if (fb_addr == 0 || width < 320 || height < 200) {
-				klogprintf("vbe: invalid fb fields, skipping\n");
-				off += (tag_size + 7) & ~7u;
-				continue;
-			}
-
-			if (ftype != 1 || (bpp != 15 && bpp != 16 && bpp != 24 && bpp != 32)) {
-				klogprintf("vbe: unsupported framebuffer type=%u bpp=%u\n",
-					(unsigned)ftype, (unsigned)bpp);
-				off += (tag_size + 7) & ~7u;
-				continue;
-			}
-
-			size_t bytes_per_pixel = ((size_t)bpp + 7) / 8;
-			if (width > (size_t)-1 / bytes_per_pixel ||
-			    pitch < (size_t)width * bytes_per_pixel ||
-			    height > (size_t)-1 / pitch) {
-				klogprintf("vbe: invalid framebuffer geometry\n");
-				off += (tag_size + 7) & ~7u;
-				continue;
-			}
-
-			size_t fb_size = (size_t)pitch * (size_t)height;
-			void *fb_va = mmio_map_framebuffer_wc(fb_addr, fb_size);
-			if (!fb_va) {
-				klogprintf("vbe: framebuffer map failed for addr=0x%016llx size=%u\n",
-					(unsigned long long)fb_addr, (unsigned)fb_size);
-				off += (tag_size + 7) & ~7u;
-				continue;
-			}
-
-			/* parse RGB mask info if provided (framebuffer type 1 == RGB) */
-			if (ftype == 1 && tag_size >= 40) {
-				uint8_t rpos = *(uint8_t*)(p + off + 32);
-				uint8_t rsize = *(uint8_t*)(p + off + 33);
-				uint8_t gpos = *(uint8_t*)(p + off + 34);
-				uint8_t gsize = *(uint8_t*)(p + off + 35);
-				uint8_t bpos = *(uint8_t*)(p + off + 36);
-				uint8_t bsize = *(uint8_t*)(p + off + 37);
-				/* apply (with some sanity checks) */
-				if (rsize > 0 && rsize <= 8) { g_rpos = rpos; g_rsize = rsize; }
-				if (gsize > 0 && gsize <= 8) { g_gpos = gpos; g_gsize = gsize; }
-				if (bsize > 0 && bsize <= 8) { g_bpos = bpos; g_bsize = bsize; }
-				klogprintf("vbe: rgb mask rpos=%u rsize=%u gpos=%u gsize=%u bpos=%u bsize=%u\n",
-					(unsigned)g_rpos, (unsigned)g_rsize, (unsigned)g_gpos, (unsigned)g_gsize, (unsigned)g_bpos, (unsigned)g_bsize);
-			}
-
-			g_frontbuf = fb_va;
-			g_front_pa = fb_addr;
-			g_backbuf = kcalloc(1, fb_size);
-			g_width = width;
-			g_height = height;
-			g_pitch = pitch;
-			g_bpp = bpp;
-			g_enabled = 1;
-			klogprintf("vbe: framebuffer at %p %ux%u bpp=%u pitch=%u shadow=%s\n",
-				(void *)(uintptr_t)fb_addr, width, height, (unsigned)g_bpp,
-				(unsigned)g_pitch, g_backbuf ? "yes" : "no");
-			qemu_debug_printf("vbe: mapped fb_phys=%p -> fb_va=%p backbuf=%p width=%u height=%u bpp=%u pitch=%u\n",
-				(void*)(uintptr_t)fb_addr, fb_va, g_backbuf, (unsigned)width, (unsigned)height, (unsigned)bpp, (unsigned)pitch);
-			/* Do not scribble test pattern into the front buffer: on some hosts
-			 * GRUB's FB phys overlaps the relocated initrd, and early fills
-			 * destroyed cpio headers (bad magic a few hundred bytes in). */
-			return 1;
-		}
-
-		off += (tag_size + 7) & ~7u;
+	klogprintf("vbe: Linux screen_info framebuffer addr=0x%016llx pitch=%u width=%u height=%u bpp=%u\n",
+		(unsigned long long)fb_addr, (unsigned)pitch, (unsigned)width,
+		(unsigned)height, (unsigned)bpp);
+	if (!fb_addr || fb_addr == 0xB8000ULL || fb_addr == 0xB0000ULL ||
+	    width < 320 || height < 200 ||
+	    (bpp != 15 && bpp != 16 && bpp != 24 && bpp != 32)) {
+		klogprintf("vbe: invalid or unsupported Linux framebuffer fields\n");
+		return 0;
 	}
-	klogprintf("vbe: no framebuffer tag found in multiboot info\n");
-	return 0;
-}
+	size_t bytes_per_pixel = ((size_t)bpp + 7) / 8;
+	if (width > (size_t)-1 / bytes_per_pixel ||
+	    pitch < (size_t)width * bytes_per_pixel ||
+	    height > (size_t)-1 / pitch) {
+		klogprintf("vbe: invalid framebuffer geometry\n");
+		return 0;
+	}
+	size_t fb_size = (size_t)pitch * height;
+	if (*(const uint32_t *)(p + 0x1c) &&
+	    fb_size > *(const uint32_t *)(p + 0x1c)) {
+		klogprintf("vbe: framebuffer size exceeds Linux screen_info range\n");
+		return 0;
+	}
+	void *fb_va = mmio_map_framebuffer_wc(fb_addr, fb_size);
+	if (!fb_va) {
+		klogprintf("vbe: framebuffer map failed for addr=0x%016llx size=%u\n",
+			(unsigned long long)fb_addr, (unsigned)fb_size);
+		return 0;
+	}
+	if (rsize > 0 && rsize <= 8) { g_rpos = rpos; g_rsize = rsize; }
+	if (gsize > 0 && gsize <= 8) { g_gpos = gpos; g_gsize = gsize; }
+	if (bsize > 0 && bsize <= 8) { g_bpos = bpos; g_bsize = bsize; }
+	klogprintf("vbe: RGB mask rpos=%u rsize=%u gpos=%u gsize=%u bpos=%u bsize=%u\n",
+		(unsigned)g_rpos, (unsigned)g_rsize, (unsigned)g_gpos,
+		(unsigned)g_gsize, (unsigned)g_bpos, (unsigned)g_bsize);
 
+	g_frontbuf = fb_va;
+	g_front_pa = fb_addr;
+	g_backbuf = kcalloc(1, fb_size);
+	g_width = width;
+	g_height = height;
+	g_pitch = pitch;
+	g_bpp = bpp;
+	g_enabled = 1;
+	klogprintf("vbe: framebuffer at %p %ux%u bpp=%u pitch=%u shadow=%s\n",
+		(void *)(uintptr_t)fb_addr, width, height, (unsigned)g_bpp,
+		(unsigned)g_pitch, g_backbuf ? "yes" : "no");
+	qemu_debug_printf("vbe: mapped fb_phys=%p -> fb_va=%p backbuf=%p width=%u height=%u bpp=%u pitch=%u\n",
+		(void *)(uintptr_t)fb_addr, fb_va, g_backbuf, (unsigned)width,
+		(unsigned)height, (unsigned)bpp, (unsigned)pitch);
+	return 1;
+}

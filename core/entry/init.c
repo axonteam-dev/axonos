@@ -44,7 +44,6 @@
 #include <overlayfs.h>
 #include <boot_brk.h>
 #include <bootparam.h>
-#include <mb2_linux_shim.h>
 #include <ramfs.h>
 #include <fat32.h>
 #include <minix.h>
@@ -1287,39 +1286,20 @@ static int boot_resolve_root_identifier(const char *value)
         return -1;
 }
 
-static void boot_select_init(uint32_t magic, uint64_t info)
+static void boot_select_init(const char *cmdline)
 {
-        if (magic != 0x36d76289u || !info)
+        if (!cmdline)
                 return;
-        const uint8_t *p = (const uint8_t *)(uintptr_t)info;
-        uint32_t total = *(const uint32_t *)p;
-        if (total < 16 || total > 1024u * 1024u)
+        size_t len = 0;
+        while (len < 2048 && cmdline[len])
+                len++;
+        if (len == 2048)
                 return;
-        for (uint32_t off = 8; off + 8 <= total; ) {
-                uint32_t type = *(const uint32_t *)(p + off);
-                uint32_t size = *(const uint32_t *)(p + off + 4);
-                if (size < 8 || size > total - off)
-                        break;
-                if (type == 1 && size > 8) {
-                        const char *cmdline = (const char *)(p + off + 8);
-                        size_t len = size - 8;
-                        size_t n = 0;
-                        while (n < len && cmdline[n]) n++;
-                        /* Keep the real boot command line for /proc/cmdline (systemd reads it). */
-                        procfs_set_kernel_cmdline(cmdline, n);
-                        if (n < len)
-                                syscall_configure_init_trace(cmdline);
-                        if (n < len && strstr(cmdline, "axon.init=systemd"))
-                                boot_wants_systemd = 1;
-                        boot_parse_root_option(cmdline, n);
-                        if (axon_root_requested && axon_root_dev[0] &&
-                            boot_resolve_root_identifier(axon_root_dev) != 0)
-                                axon_root_dev[0] = '\0';
-                }
-                if (size > UINT32_MAX - 7u)
-                        break;
-                off += (size + 7u) & ~7u;
-        }
+        procfs_set_kernel_cmdline(cmdline, len);
+        syscall_configure_init_trace(cmdline);
+        if (strstr(cmdline, "axon.init=systemd"))
+                boot_wants_systemd = 1;
+        boot_parse_root_option(cmdline, len);
 }
 
 /* Replace the live ramfs/overlay root with a persistent block filesystem.
@@ -1404,6 +1384,12 @@ static int boot_mount_requested_root(void)
                 return 0;
         if (!axon_root_dev[0])
                 return -1;
+        /* Disks are registered long after boot_select_init() parses cmdline.
+         * Resolve paths and UUID/LABEL identifiers only once devfs is ready. */
+        if (boot_resolve_root_identifier(axon_root_dev) != 0) {
+                klogprintf("boot: requested root %s not found\n", axon_root_dev);
+                return -1;
+        }
 #ifdef EXT2_SUPPORT
         return boot_mount_disk_root();
 #else
@@ -1414,30 +1400,25 @@ static int boot_mount_requested_root(void)
 /*
  * start_kernel() — the AxonOS analog of Linux init/main.c start_kernel().
  * The decompressor (boot/kzip_stub.c decompress_kernel) has already imaged
- * this ELF at its link-time address with BSS cleared and jumps here with
- * (multiboot_magic, multiboot_info, stub_end) in RDI/RSI/RDX.
+ * this ELF at its link-time address with BSS cleared and jumps here with the
+ * preserved Linux boot_params pointer and stub end in RDI/RSI.
  */
-void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t stub_end) {
-        boot_select_init(multiboot_magic, multiboot_info);
+void start_kernel(uint64_t linux_boot_params_phys, uint64_t stub_end) {
+        const uint8_t *linux_boot_params =
+                (const uint8_t *)(uintptr_t)linux_boot_params_phys;
+        const char *cmdline = linux_boot_params
+                ? (const char *)(uintptr_t)*(const uint32_t *)(linux_boot_params + 0x228)
+                : NULL;
+        boot_select_init(cmdline);
         enable_cursor();
-        sysinfo_init(multiboot_magic, multiboot_info);
+        sysinfo_init(linux_boot_params_phys);
+        uint64_t axon_boot_params_phys = linux_boot_params_phys;
 
-        /* Linux boot_params (zeropage): filled by real linux+initrd loaders, or synthesized
-         * from Multiboot2 module2 by mb2_linux_shim (GRUB does not pass boot_params with multiboot2). */
-        static __attribute__((aligned(4096))) uint8_t axon_synth_bootparams[LINUX_BOOTPARAM_MIN_SIZE];
-        uint64_t axon_boot_params_phys = 0;
-        if (multiboot_magic == 0x36d76289u && multiboot_info != 0) {
-                if (mb2_linux_shim_fill_bootparams(multiboot_magic, multiboot_info, axon_synth_bootparams,
-                                                                                   sizeof axon_synth_bootparams, "initfs") == 0)
-                        axon_boot_params_phys = (uint64_t)(uintptr_t)axon_synth_bootparams;
-        }
-
-        /* Treat the firmware map as a set, not a single high-water mark.
-         * The compressed stub's stack, tables and saved MB2 block remain live. */
+        /* Treat the Linux E820 map as a set; the compressed stub's low memory
+         * remains reserved while this kernel initializes its own allocators. */
         static struct bootmem bootmem;
-        if (bootmem_from_multiboot(&bootmem, multiboot_magic,
-                                   (const void *)(uintptr_t)multiboot_info,
-                                   MMIO_IDENTITY_LIMIT) != 0 ||
+        if (bootmem_from_linux_bootparams(&bootmem, linux_boot_params, 4096,
+                                          MMIO_IDENTITY_LIMIT) != 0 ||
             bootmem_reserve(&bootmem, 0, (uintptr_t)_end) != 0 ||
             stub_end < 0x08000000ULL ||
             bootmem_reserve(&bootmem, 0x08000000ULL, stub_end) != 0) {
@@ -1448,9 +1429,8 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
          * the PMM until physical addresses have a stable kernel-only mapping. */
         {
                 static struct bootmem all_bootmem;
-                if (bootmem_from_multiboot(&all_bootmem, multiboot_magic,
-                                           (const void *)(uintptr_t)multiboot_info,
-                                           1ULL << 52) == 0)
+                if (bootmem_from_linux_bootparams(&all_bootmem, linux_boot_params,
+                                                  4096, 1ULL << 52) == 0)
                         kprintf("bootmem: usable above 4 GiB after boot reservations: %llu MiB (unmanaged)\n",
                                 (unsigned long long)(bootmem_free_bytes(&all_bootmem,
                                         MMIO_IDENTITY_LIMIT, 1ULL << 52) >> 20));
@@ -1471,14 +1451,14 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
         }
 
         /*
-         * GRUB allocates very large Multiboot modules top-down. Relocate before
+         * Linux-protocol loaders may place large initrds top-down. Relocate before
          * PCI/video so the image cannot sit in a BAR/aperture or in the mid-RAM
          * window where the identity heap prefers to live (USER_STACK_TOP+32MiB =
          * 0x62000000 used to collide with that policy and show up later as
          * "cpio magic not found" with a .text-looking head).
          *
          * Park the initrd under the top of RAM; keep the heap strictly below it.
-         * Never land on the Multiboot/GRUB linear framebuffer.
+         * Never land on the Linux boot framebuffer.
          */
         if (axon_boot_params_phys) {
                 uintptr_t rd_start = 0;
@@ -1486,33 +1466,22 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
                 if (linux_bootparams_ramdisk((const void *)(uintptr_t)axon_boot_params_phys,
                                                                          &rd_start, &rd_size) == 0) {
                         uint64_t fb_lo = 0, fb_hi = 0;
-                        if (multiboot_magic == 0x36d76289u && multiboot_info != 0) {
-                                uint8_t *p = (uint8_t *)(uintptr_t)multiboot_info;
-                                uint32_t total_size = *(uint32_t *)p;
-                                if (total_size >= 16u && total_size <= (64u * 1024u * 1024u)) {
-                                        uint32_t off = 8;
-                                        while (off + 8u <= total_size) {
-                                                uint32_t tag_type = *(uint32_t *)(p + off);
-                                                uint32_t tag_size = *(uint32_t *)(p + off + 4);
-                                                if (tag_size < 8u) break;
-                                                if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size) break;
-                                                if (tag_type == 0u) break;
-                                                if (tag_type == 8u && tag_size >= 32u) {
-                                                        uint64_t fb_addr = *(uint64_t *)(p + off + 8);
-                                                        uint32_t pitch = *(uint32_t *)(p + off + 16);
-                                                        uint32_t height = *(uint32_t *)(p + off + 24);
-                                                        if (fb_addr && fb_addr != 0xB8000ULL && fb_addr != 0xB0000ULL &&
-                                                                pitch && height) {
-                                                                uint64_t fb_sz = (uint64_t)pitch * (uint64_t)height;
-                                                                if (fb_sz > 0 && fb_addr + fb_sz > fb_addr) {
-                                                                        fb_lo = fb_addr;
-                                                                        fb_hi = fb_addr + fb_sz;
-                                                                }
-                                                        }
-                                                        break;
-                                                }
-                                                off += (tag_size + 7u) & ~7u;
-                                        }
+                        if (linux_boot_params &&
+                            (linux_boot_params[0x0f] == 0x23 ||
+                             linux_boot_params[0x0f] == 0x70)) {
+                                uint64_t fb_addr =
+                                        *(const uint32_t *)(linux_boot_params + 0x18);
+                                if (*(const uint32_t *)(linux_boot_params + 0x36) & 2u)
+                                        fb_addr |= (uint64_t)*(const uint32_t *)
+                                                (linux_boot_params + 0x3a) << 32;
+                                uint64_t fb_sz =
+                                        (uint64_t)*(const uint16_t *)(linux_boot_params + 0x24) *
+                                        *(const uint16_t *)(linux_boot_params + 0x14);
+                                if (fb_addr && fb_addr != 0xB8000ULL &&
+                                    fb_addr != 0xB0000ULL && fb_sz &&
+                                    fb_addr + fb_sz > fb_addr) {
+                                        fb_lo = fb_addr;
+                                        fb_hi = fb_addr + fb_sz;
                                 }
                         }
 
@@ -1524,14 +1493,15 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
                                 else if (rd_size >= 6 && h[0] == '0' && h[1] == '7' && h[2] == '0' &&
                                                  h[3] == '7' && h[4] == '0' && (h[5] == '1' || h[5] == '2'))
                                         magic_ok = 1;
-                                kprintf("initfs: GRUB module phys 0x%llx size %llu head %02x %02x %02x %02x %s\n",
+                                kprintf("initfs: Linux initrd phys 0x%llx size %llu head %02x %02x %02x %02x %s\n",
                                                 (unsigned long long)rd_start, (unsigned long long)rd_size,
                                                 rd_size > 0 ? h[0] : 0, rd_size > 1 ? h[1] : 0,
                                                 rd_size > 2 ? h[2] : 0, rd_size > 3 ? h[3] : 0,
                                                 magic_ok ? "(ok)" : "(BAD magic — image may be corrupted)");
                         }
 
-                        uint64_t identity_end = sysinfo_identity_usable_end(multiboot_info);
+                        uint64_t identity_end =
+                                sysinfo_identity_usable_end(linux_boot_params_phys);
                         if (identity_end == 0) {
                                 int reported_mb = sysinfo_ram_mb();
                                 uint64_t reported = reported_mb > 0
@@ -1636,7 +1606,8 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
                 const uintptr_t HEAP_ABOVE_USER =
                         (uintptr_t)USER_STACK_TOP + (16u * 1024u * 1024u);
                 int ram_mb = sysinfo_ram_mb();
-                uint64_t identity_end = sysinfo_identity_usable_end(multiboot_info);
+                uint64_t identity_end =
+                        sysinfo_identity_usable_end(linux_boot_params_phys);
                 if (identity_end == 0) {
                         uint64_t reported = ram_mb > 0
                                 ? (uint64_t)ram_mb * 1024ULL * 1024ULL : 0x80000000ULL;
@@ -1653,11 +1624,6 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
                                         want = mods_end_aligned;
                                 if (heap_start < want)
                                         heap_start = want;
-                        }
-                        if (multiboot_magic == 0x36d76289u && mods_end_aligned == 0u) {
-                                uintptr_t reloc_ceiling = (uintptr_t)AXON_MB2_MODULE_RELOC_CEIL;
-                                if (heap_start < reloc_ceiling)
-                                        heap_start = reloc_ceiling;
                         }
                 } else {
                         /* High initrd: heap lives below it, above the user mmap window. */
@@ -1764,7 +1730,7 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
 
         gdt_init();
         boot_brk(0x4E);
-        smp_init(multiboot_magic, multiboot_info);
+        smp_init(linux_boot_params_phys);
         boot_brk(0x4F);
         boot_brk(0x50);
 
@@ -1792,8 +1758,8 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
         boot_brk(0x51);
         int vbe_init = 0;
         /* Initialize VBE framebuffer console after heap is available */
-        if (multiboot_info != 0) {
-                if (vbe_init_from_multiboot(multiboot_magic, multiboot_info)) {
+        if (linux_boot_params_phys != 0) {
+                if (vbe_init_from_linux_bootparams(linux_boot_params_phys)) {
                         if (vbe_is_available()) {
                                 uint32_t w = vbe_get_width();
                                 uint32_t h = vbe_get_height();
@@ -1808,7 +1774,7 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
                                 }
                         }
                 } else {
-                        kprintf("vbe: init_from_multiboot returned error\n");
+                        kprintf("vbe: init_from_linux_bootparams returned error\n");
                         vbe_init = 0;
                 }
         }
@@ -1835,12 +1801,12 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
         klogprintf(OS_NAME " v" OS_VERSION ".\n");
         sysinfo_print_platform();
         sysinfo_print_dmi();
-        sysinfo_print_e820(multiboot_magic, multiboot_info);
+        sysinfo_print_e820(linux_boot_params_phys);
         if (vbe_is_available() == 1) klogprintf("screen: Set mode: %ux%u@%u.\n", vbe_get_width(), vbe_get_height(), vbe_get_bpp());
         else klogprintf("screen: Set VGA+ 80x25 16 colors\n");
 
         /* ACPI fixed-feature power button (SCI). Best-effort: do not fail boot on errors. */
-        (void)acpi_powerbtn_init(multiboot_magic, multiboot_info);
+        (void)acpi_powerbtn_init(linux_boot_params_phys);
         
         apic_init();
         apic_timer_init();
@@ -1856,8 +1822,7 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
 #if defined(AXON_EXPERIMENTAL_DIRECT_MAP) && AXON_EXPERIMENTAL_DIRECT_MAP
         /* BSP only: paging_init enabled NXE; no task CR3 or AP exists yet.
          * mm_kernel() may already have captured this same bootstrap root. */
-        if (direct_map_boot_install(multiboot_magic,
-                                    (const void *)(uintptr_t)multiboot_info) != 0)
+        if (direct_map_boot_install(linux_boot_params) != 0)
                 kprintf("direct-map: experimental install failed; disabled\n");
         else
                 kprintf("direct-map: experimental supervisor map installed; high RAMFS pool %llu pages; PMM unchanged\n",
@@ -1868,7 +1833,7 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
 #if defined(AXON_EXPERIMENTAL_EARLY_SCHED) && AXON_EXPERIMENTAL_EARLY_SCHED
         /* Test Linux-like ordering without changing the production boot path.
          * Finalize the APIC map before thread_init sizes the idle-thread set. */
-        smp_finalize_topology(multiboot_magic, multiboot_info);
+        smp_finalize_topology(linux_boot_params_phys);
         thread_init();
 #endif
         // Enabling interrupts
@@ -1946,7 +1911,7 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
         /* Linux timekeeping_init(): snapshot RTC against the monotonic clock. */
         timekeeping_init();
 #if !defined(AXON_EXPERIMENTAL_EARLY_SCHED) || !AXON_EXPERIMENTAL_EARLY_SCHED
-        smp_finalize_topology(multiboot_magic, multiboot_info);
+        smp_finalize_topology(linux_boot_params_phys);
 #endif
 
         pci_init();
@@ -2003,12 +1968,28 @@ void start_kernel(uint32_t multiboot_magic, uint64_t multiboot_info, uint64_t st
                 else
                         kprintf("initfs: warning: no init (/linuxrc,/init,/sbin/init,/bin/init) found\n");
         } else {
-                klogprintf_level(KLOG_ERR, "initfs: error: failed, code: %d\n", r);
-                /* A disk-root boot deliberately omits the initfs module; the
-                 * temporary ramfs root is enough until ext2 takes over /. */
-                if (!axon_root_dev[0])
-                        for (;;);
-                klogprintf("boot: no initfs; using temporary ramfs root for disk boot\n");
+                if (r == 3) {
+                        if (!axon_root_dev[0]) {
+                                kprintf("boot: fatal: no initrd and no usable root= was passed\n");
+                                kprintf("boot: GRUB entry must use: linux /boot/axon root=/dev/sdXN axon.init=systemd\n");
+                                klogprintf_level(KLOG_ERR,
+                                                 "boot: persistent root missing; refusing to continue\n");
+                                for (;;)
+                                        asm volatile("cli; hlt" ::: "memory");
+                        }
+                        kprintf("boot: no initrd; attempting persistent root %s\n",
+                                axon_root_dev);
+                        klogprintf("boot: no initrd; using temporary ramfs until %s is mounted\n",
+                                   axon_root_dev);
+                } else {
+                        kprintf("boot: initrd could not be loaded (error %d)\n", r);
+                        klogprintf_level(KLOG_ERR, "initfs: error: failed, code: %d\n", r);
+                        if (!axon_root_dev[0])
+                                for (;;)
+                                        asm volatile("cli; hlt" ::: "memory");
+                        klogprintf("boot: continuing toward persistent root %s\n",
+                                   axon_root_dev);
+                }
         }
 #if defined(AUTOFS_CONTROL_DEVICE) && AUTOFS_CONTROL_DEVICE
         if (mount_deferred_start() != 0)

@@ -82,8 +82,8 @@ esac
 
     def test_integrated_in_image_build(self):
         build = (TOOLS / 'build-glibc-iso.sh').read_text()
-        self.assertIn('dbus dbus-x11 pm-utils at-spi2-core', build)
-        self.assertIn('bash "$ROOT/tools/prepare-xfce-services.sh" "$ROOTFS"', build)
+        self.assertIn('"$ROOT/tools/slim-live-rootfs.sh" "$ROOTFS"', build)
+        self.assertNotIn('dbus-x11 pm-utils at-spi2-core', build)
 
 
 if __name__ == '__main__':

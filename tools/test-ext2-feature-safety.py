@@ -24,7 +24,7 @@ struct ext2_mount {
     void *image; size_t img_size; int device_id; uint32_t start_lba, part_sectors;
     struct ext2_super_block sb;
     uint32_t block_size, inode_size, inodes_per_group, blocks_per_group;
-    uint32_t groups, first_ino;
+    uint32_t groups, first_ino, ro_compat;
 };
 static int disk_read_sectors(int id, uint32_t lba, void *buf, int n) {
     (void)id; (void)lba; (void)buf; (void)n; return -1;

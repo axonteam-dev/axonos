@@ -30,6 +30,9 @@ int disk_count(void);
 int disk_read_sectors(int device_id, uint32_t lba, void *buf, uint32_t sectors);
 int disk_write_sectors(int device_id, uint32_t lba, const void *buf, uint32_t sectors);
 int disk_flush(int device_id);
+/* Flush devices written since their last successful barrier. Returns the first
+ * error while still attempting the remaining devices. */
+int disk_flush_dirty(void);
 /*
  * Update part of a sector range without allowing another disk operation
  * between the read and write. The caller supplies a scratch buffer of

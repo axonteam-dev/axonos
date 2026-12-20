@@ -8,11 +8,6 @@
 #include <power.h>
 #include <vga.h>
 
-/* Multiboot2 constants (duplicated from smp_madt.c for standalone init) */
-#define MB2_MAGIC 0x36d76289u
-#define MB2_TAG_ACPI_OLD 14u
-#define MB2_TAG_ACPI_NEW 15u
-
 /* FADT IA-PC flags (ACPI 6.x): bit 20 = HW_REDUCED_ACPI */
 #define FADT_HW_REDUCED_ACPI (1u << 20)
 
@@ -27,13 +22,6 @@ struct acpi_sdt_hdr {
 	uint32_t creator_id;
 	uint32_t creator_revision;
 } __attribute__((packed));
-
-typedef struct {
-	uint64_t addr;
-	uint64_t len;
-	uint32_t type;
-	uint32_t zero;
-} __attribute__((packed)) mb2_mmap_ent_t;
 
 /*
  * ACPI 1.0 FADT through fixed-feature flags (first 116 bytes of FACP body after
@@ -146,77 +134,10 @@ static int rsdp_find_legacy_rom(uint64_t *xsdt_or_rsdt_pa, int *use_xsdt) {
 	return scan_rsdp_region(0xE0000u, 0x20000u, xsdt_or_rsdt_pa, use_xsdt);
 }
 
-static int rsdp_scan_mb2_acpi_mmap(uint64_t multiboot_info_ptr, uint64_t *root_pa, int *use_xsdt) {
-	uint8_t *p = (uint8_t *)(uintptr_t)multiboot_info_ptr;
-	uint32_t total_size = *(uint32_t *)p;
-	if (total_size < 16 || total_size > (64u * 1024u * 1024u))
-		return -1;
-
-	uint32_t off = 8;
-	while (off + 8 <= total_size) {
-		uint32_t tag_type = *(uint32_t *)(p + off);
-		uint32_t tag_size = *(uint32_t *)(p + off + 4);
-		if (tag_size < 8)
-			break;
-		if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size)
-			break;
-		if (tag_type == 0)
-			break;
-
-		if (tag_type == 6 && tag_size >= 16) {
-			uint32_t entry_size = *(uint32_t *)(p + off + 8);
-			if (entry_size >= sizeof(mb2_mmap_ent_t)) {
-				uint32_t entries_off = off + 16;
-				uint32_t entries_end = off + tag_size;
-				for (uint32_t eoff = entries_off; eoff + entry_size <= entries_end; eoff += entry_size) {
-					mb2_mmap_ent_t *e = (mb2_mmap_ent_t *)(p + eoff);
-					if (e->type != 3u && e->type != 4u)
-						continue;
-					if (e->len == 0)
-						continue;
-					if (scan_rsdp_region(e->addr, e->len, root_pa, use_xsdt) == 0)
-						return 0;
-				}
-			}
-		}
-		off += (tag_size + 7) & ~7u;
-	}
-	return -1;
-}
-
-static int rsdp_from_mb2_acpi_tags(uint64_t multiboot_info_ptr, uint64_t *root_pa, int *use_xsdt) {
-	uint8_t *p = (uint8_t *)(uintptr_t)multiboot_info_ptr;
-	uint32_t total_size = *(uint32_t *)p;
-	if (total_size < 16 || total_size > (64u * 1024u * 1024u))
-		return -1;
-
-	uint32_t off = 8;
-	while (off + 8 <= total_size) {
-		uint32_t tag_type = *(uint32_t *)(p + off);
-		uint32_t tag_size = *(uint32_t *)(p + off + 4);
-		if (tag_size < 8)
-			break;
-		if ((uint64_t)off + (uint64_t)tag_size > (uint64_t)total_size)
-			break;
-		if (tag_type == 0)
-			break;
-
-		if ((tag_type == MB2_TAG_ACPI_OLD || tag_type == MB2_TAG_ACPI_NEW) && tag_size >= 8u + 20u) {
-			const uint8_t *rp = (const uint8_t *)(p + off + 8);
-			if (parse_rsdp_at(rp, root_pa, use_xsdt) == 0)
-				return 0;
-		}
-
-		off += (tag_size + 7) & ~7u;
-	}
-	return -1;
-}
-
-static int locate_rsdp(uint64_t *root_pa, int *use_xsdt, uint32_t mb_magic, uint64_t mb_info) {
-	if (mb_magic == MB2_MAGIC && mb_info != 0) {
-		if (rsdp_from_mb2_acpi_tags(mb_info, root_pa, use_xsdt) == 0)
-			return 0;
-		if (rsdp_scan_mb2_acpi_mmap(mb_info, root_pa, use_xsdt) == 0)
+static int locate_rsdp(uint64_t *root_pa, int *use_xsdt, uint64_t boot_params_phys) {
+	if (boot_params_phys) {
+		uint64_t rsdp = *(const uint64_t *)(uintptr_t)(boot_params_phys + 0x70u);
+		if (rsdp && parse_rsdp_at(acpi_phys8(rsdp), root_pa, use_xsdt) == 0)
 			return 0;
 	}
 	if (rsdp_find_legacy_rom(root_pa, use_xsdt) == 0)
@@ -286,53 +207,69 @@ static int g_sci_inited;
 #define PM1_CNT_SCI_EN (1u << 0)
 #define PM1_CNT_SLP_EN (1u << 13)
 
-/*
- * AML: Name(\_S5_, Package(...) { ... constants ... })
- * We scan for the 5-byte name opcode sequence used by most firmware (incl. QEMU/VBox/VMware).
- */
+/* Accept only literal AML integers. Do not mistake unrelated BytePrefix
+ * opcodes elsewhere in the definition block for package elements. */
+static int acpi_s5_integer(const uint8_t *aml, uint32_t end, uint32_t *pos,
+                           uint8_t *value) {
+	if (!aml || !pos || !value || *pos >= end)
+		return -1;
+	uint8_t op = aml[(*pos)++];
+	if (op == 0x00u || op == 0x01u) {
+		*value = op;
+		return 0;
+	}
+	unsigned bytes = op == 0x0au ? 1u : op == 0x0bu ? 2u :
+	                 op == 0x0cu ? 4u : op == 0x0eu ? 8u : 0u;
+	if (!bytes || bytes > end - *pos)
+		return -1;
+	uint64_t number = 0;
+	for (unsigned i = 0; i < bytes; i++)
+		number |= (uint64_t)aml[(*pos)++] << (i * 8u);
+	if (number > 7u)
+		return -1;
+	*value = (uint8_t)number;
+	return 0;
+}
+
+/* Parse the literal Name(_S5_, Package(...) { SLP_TYPa, SLP_TYPb, ... })
+ * form; reject unsupported or malformed AML instead of guessing. */
 static void acpi_try_parse_s5_from_aml(const uint8_t *aml, uint32_t aml_len) {
-	if (!aml || aml_len < 16 || g_hw.have_s5)
+	if (!aml || aml_len < 10 || g_hw.have_s5)
 		return;
 
-	for (uint32_t i = 0; i + 8 < aml_len; i++) {
-		uint32_t body = 0;
-		/* NameOp + "_S5_" */
-		if (aml[i] == 0x08u && aml[i + 1] == 0x5Fu && aml[i + 2] == 0x53u && aml[i + 3] == 0x35u &&
-		    aml[i + 4] == 0x5Fu)
-			body = i + 5u;
-		/* RootChar '\' + NameSeg "_S5_" */
-		else if (aml[i] == 0x5Cu && aml[i + 1] == 0x5Fu && aml[i + 2] == 0x53u && aml[i + 3] == 0x35u &&
-			 aml[i + 4] == 0x5Fu)
-			body = i + 5u;
-		else
+	for (uint32_t i = 0; i + 8u < aml_len; i++) {
+		if (aml[i] != 0x08u) /* NameOp */
 			continue;
-
-		uint8_t typa = 0xFF;
-		uint8_t typb = 0xFF;
-		const uint32_t scan_end = (body + 96u < aml_len) ? (body + 96u) : aml_len;
-		for (uint32_t j = body; j + 1u < scan_end; j++) {
-			if (aml[j] != 0x0Au)
-				continue;
-			uint8_t v = aml[j + 1u];
-			if (v > 15u)
-				continue;
-			if (typa == 0xFFu)
-				typa = v;
-			else if (typb == 0xFFu)
-				typb = v;
-			else
-				break;
-		}
-		if (typa != 0xFFu) {
-			if (typb == 0xFFu)
-				typb = typa;
-			g_hw.slp_typa = typa;
-			g_hw.slp_typb = typb;
-			g_hw.have_s5 = 1;
-			klogprintf("acpi: parsed _S5_ SLP_TYPa=%u SLP_TYPb=%u\n",
-			           (unsigned)g_hw.slp_typa, (unsigned)g_hw.slp_typb);
-			return;
-		}
+		uint32_t p = i + 1u;
+		if (p < aml_len && aml[p] == 0x5cu) p++; /* RootChar */
+		if (aml_len - p < 6u || memcmp(aml + p, "_S5_", 4) != 0)
+			continue;
+		p += 4u;
+		if (aml[p++] != 0x12u) /* PackageOp */
+			continue;
+		uint32_t length_start = p;
+		uint8_t lead = aml[p++];
+		unsigned follow = lead >> 6;
+		if (follow > aml_len - p)
+			continue;
+		uint32_t length = follow ? (lead & 0x0fu) : (lead & 0x3fu);
+		for (unsigned j = 0; j < follow; j++)
+			length |= (uint32_t)aml[p++] << (4u + j * 8u);
+		if (length > aml_len - length_start || length < p - length_start + 1u)
+			continue;
+		uint32_t end = length_start + length;
+		if (aml[p++] < 2u) /* NumElements */
+			continue;
+		uint8_t typa, typb;
+		if (acpi_s5_integer(aml, end, &p, &typa) != 0 ||
+		    acpi_s5_integer(aml, end, &p, &typb) != 0)
+			continue;
+		g_hw.slp_typa = typa;
+		g_hw.slp_typb = typb;
+		g_hw.have_s5 = 1;
+		klogprintf("acpi: parsed _S5_ SLP_TYPa=%u SLP_TYPb=%u\n",
+		           (unsigned)typa, (unsigned)typb);
+		return;
 	}
 }
 
@@ -471,13 +408,13 @@ void acpi_try_power_off(void) {
 	}
 }
 
-int acpi_powerbtn_init(uint32_t multiboot_magic, uint64_t multiboot_info) {
+int acpi_powerbtn_init(uint64_t linux_boot_params_phys) {
 	memset(&g_hw, 0, sizeof(g_hw));
 	g_sci_inited = 0;
 
 	uint64_t root = 0;
 	int xsdt = 0;
-	if (locate_rsdp(&root, &xsdt, multiboot_magic, multiboot_info) != 0)
+	if (locate_rsdp(&root, &xsdt, linux_boot_params_phys) != 0)
 		return -1;
 
 	const struct acpi_sdt_hdr *fadt_hdr = find_table_sig(root, xsdt, "FACP");

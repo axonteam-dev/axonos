@@ -10,9 +10,9 @@
 /*
  * Very small "graceful" power control:
  * - IRQ handlers only request an action
- * - the idle thread executes the action in normal thread context
- *
- * This avoids doing complex work from interrupt context.
+ * - the scheduler or timer path consumes the pending action
+ * - the terminal hardware operation must not wait for timer ticks: the
+ *   consumer can itself be running in timer interrupt context
  */
 
 typedef enum {
@@ -50,13 +50,9 @@ void power_poll(void) {
 	if (act == POWER_ACT_SHUTDOWN) {
 		klogprintf("power: shutdown requested (%s)\n", why);
 
-		/* Give the operator time to see the message and allow klog file appends. */
-		apic_timer_sleep_ms(1500);
-
 		acpi_try_power_off();
 	} else if (act == POWER_ACT_REBOOT) {
 		klogprintf("power: reboot requested (%s)\n", why);
 		reboot_system();
 	}
 }
-

@@ -1738,7 +1738,9 @@ int elf_load_from_path_info(const char *path, uint64_t load_base_override,
             } else {
                 memset((char *)dst + ph->p_filesz, 0, zlen);
             }
-        } else if ((ph->p_filesz & 0xFFFULL) && !image_from_cache) {
+        } else if (ph->p_filesz &&
+                   (((uint64_t)(uintptr_t)dst + ph->p_filesz) & 0xFFFULL) &&
+                   !image_from_cache) {
             /* memsz==filesz with a partial last file page: zero the tail beyond
              * EOF. Frames were not zeroed by mm_make_private_range_nozero. */
             thread_t *tc = elf_bprm_thread();

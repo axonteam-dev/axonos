@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUTPUT="${1:-$ROOT/build/axonos.iso}"
-KERNEL="${2:-$ROOT/build/axonos.elf}"
+KERNEL="${2:-$ROOT/build/axon}"
 SOURCE_SFS="$ROOT/iso/boot/initfs.sfs"
 
 for cmd in python3 unshare chroot unsquashfs mksquashfs grub-mkrescue strings flock; do
@@ -14,7 +14,7 @@ for cmd in python3 unshare chroot unsquashfs mksquashfs grub-mkrescue strings fl
     }
 done
 [[ -f "$SOURCE_SFS" ]] || { echo "build-glibc-iso: missing $SOURCE_SFS" >&2; exit 1; }
-[[ -f "$KERNEL" ]] || { echo "build-glibc-iso: missing kernel ELF $KERNEL (run make kernel first)" >&2; exit 1; }
+[[ -f "$KERNEL" ]] || { echo "build-glibc-iso: missing Linux boot image $KERNEL (run make kernel first)" >&2; exit 1; }
 
 WORK="$(mktemp -d /tmp/opencode/axon-glibc.XXXXXX)"
 RESTORE_RESOLV=0
@@ -39,36 +39,35 @@ SFS_OUT="${OUTPUT%.iso}.sfs"
 CACHE_MANIFEST="${SFS_OUT}.cache.json"
 KERNEL_BUILD="$(cd "$(dirname "$KERNEL")" && pwd)"
 
+use_https_debian_sources() {
+    local source
+    for source in \
+        "$1/etc/apt/sources.list" \
+        "$1"/etc/apt/sources.list.d/*.list \
+        "$1"/etc/apt/sources.list.d/*.sources; do
+        [[ -f "$source" && ! -L "$source" ]] || continue
+        sed -i \
+            -e 's|http://deb.debian.org/debian|https://deb.debian.org/debian|g' \
+            -e 's|http://security.debian.org/debian-security|https://security.debian.org/debian-security|g' \
+            "$source"
+    done
+}
+
 # Serialize builds that share an output archive, including its cache manifest.
 exec {CACHE_LOCK}>"${SFS_OUT}.lock"
 flock -x "$CACHE_LOCK"
 
 assemble_iso() {
     local iso_tree="$WORK/iso"
-    local linux_image="$WORK/axon"
     local iso_tmp="$WORK/axonos-glibc.iso"
 
     cp -a "$ROOT/iso" "$iso_tree"
-    cp "$KERNEL" "$iso_tree/boot/axonos.elf"
+    cp "$KERNEL" "$iso_tree/boot/axon"
     cp "$SFS_OUT" "$iso_tree/boot/initfs.sfs"
-    python3 "$ROOT/tools/linux-boot-lab/build-image.py" --build-dir "$KERNEL_BUILD" "$linux_image"
-    cp "$linux_image" "$iso_tree/boot/axon"
-    python3 - "$iso_tree/boot/grub/grub.cfg" <<'PY'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-s = p.read_text()
-lines = []
-for line in s.splitlines():
-    if line.lstrip().startswith("multiboot2 /boot/axonos.elf") and "axon.init=systemd" not in line:
-        line += " axon.init=systemd"
-    lines.append(line)
-p.write_text("\n".join(lines) + "\n")
-PY
     grub-mkrescue -o "$iso_tmp" "$iso_tree"
     mv -f "$iso_tmp" "$OUTPUT"
     echo "build-glibc-iso: wrote $OUTPUT"
-    echo "build-glibc-iso: Debian Trixie + glibc + systemd + apk + opkg + colored dmesg + e2fsprogs + Xfce"
+    echo "build-glibc-iso: Debian Trixie console system + glibc + systemd + apk + opkg + e2fsprogs"
 }
 
 # Reuse the persistent Trixie rootfs cache used by the local ISO workflow.
@@ -84,6 +83,7 @@ if [[ -n "${GLIBC_ROOTFS:-}" ]]; then
         echo "build-glibc-iso: GLIBC_ROOTFS is not a Debian root: $ROOTFS" >&2
         exit 1
     }
+    use_https_debian_sources "$ROOTFS"
     if [[ "${REBUILD_INITFS:-0}" != 1 && -f "$SFS_OUT" && -f "$CACHE_MANIFEST" ]]; then
         if CACHE_KEY="$(python3 "$ROOT/tools/initfs-cache.py" fingerprint \
             "$ROOTFS" "$SOURCE_SFS" "$KERNEL_BUILD")" &&
@@ -202,6 +202,7 @@ for number, layer in enumerate(manifest["layers"]):
 
 print("Fetched and verified Debian Trixie amd64 base image")
 PY
+use_https_debian_sources "$ROOTFS"
 
 # Package scripts must not start services inside the staging root. Disable apt's
 # _apt setuid sandbox because this bootstrap runs in an unprivileged userns.
@@ -223,12 +224,10 @@ APT=(unshare -Ur chroot "$ROOTFS" /usr/bin/apt-get
      -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false)
 DEBIAN_FRONTEND=noninteractive LC_ALL=C "${APT[@]}" update
 DEBIAN_FRONTEND=noninteractive LC_ALL=C "${APT[@]}" -y --no-install-recommends install \
-    ca-certificates systemd systemd-sysv systemd-resolved e2fsprogs xfce4 \
-    xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev \
-    xinit xauth x11-xserver-utils xfonts-base xkb-data console-setup-linux \
-    dbus dbus-x11 pm-utils at-spi2-core net-tools util-linux \
-    openbox tint2 pcmanfm xfce4-terminal dialog perl libterm-readline-perl-perl \
-    grub-common grub-pc fdisk dosfstools
+    ca-certificates systemd systemd-sysv systemd-resolved udev e2fsprogs locales \
+    console-setup-linux dbus net-tools util-linux dialog perl \
+    libterm-readline-perl-perl grub-common grub-pc grub-efi-amd64-bin \
+    fdisk dosfstools mtools wget
 DEBIAN_FRONTEND=noninteractive LC_ALL=C "${APT[@]}" check
 rm -f "$ROOTFS/usr/sbin/policy-rc.d"
 "${APT[@]}" clean
@@ -245,37 +244,13 @@ prepare_host_resolver() {
     fi
 }
 prepare_host_resolver
-
-# XFCE's default helper uses x-terminal-emulator. The xfce4 metapackage does
-# not guarantee a terminal with --no-install-recommends, including in old caches.
-if [[ "$(unshare -Ur chroot "$ROOTFS" /usr/bin/dpkg-query -W -f='${Status}' xfce4-terminal 2>/dev/null || true)" != 'install ok installed' ]] || \
-   [[ ! -x "$ROOTFS/usr/bin/xfce4-terminal" ]] || \
-   ! unshare -Ur chroot "$ROOTFS" /usr/bin/test -x /usr/bin/x-terminal-emulator; then
-    if ! unshare -Ur chroot "$ROOTFS" /usr/bin/dpkg-statoverride --list \
-        /usr/lib/x86_64-linux-gnu/utempter/utempter >/dev/null 2>&1; then
-        unshare -Ur chroot "$ROOTFS" /usr/bin/dpkg-statoverride --add root root 0755 \
-            /usr/lib/x86_64-linux-gnu/utempter/utempter
-    fi
-    printf '#!/bin/sh\nexit 101\n' > "$ROOTFS/usr/sbin/policy-rc.d"
-    chmod 755 "$ROOTFS/usr/sbin/policy-rc.d"
+if [[ ! -x "$ROOTFS/usr/sbin/locale-gen" || ! -f "$ROOTFS/usr/share/i18n/SUPPORTED" ]]; then
     DEBIAN_FRONTEND=noninteractive LC_ALL=C unshare -Ur chroot "$ROOTFS" \
         /usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false update
     DEBIAN_FRONTEND=noninteractive LC_ALL=C unshare -Ur chroot "$ROOTFS" \
         /usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false \
-        -y --fix-broken --no-install-recommends install
-    DEBIAN_FRONTEND=noninteractive LC_ALL=C unshare -Ur chroot "$ROOTFS" \
-        /usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false \
-        -y --no-install-recommends install xfce4-terminal
-    rm -f "$ROOTFS/usr/sbin/policy-rc.d"
+        -y --no-install-recommends install locales
 fi
-unshare -Ur chroot "$ROOTFS" /usr/bin/test -x /usr/bin/x-terminal-emulator || {
-    echo "build-glibc-iso: no working x-terminal-emulator alternative" >&2
-    exit 1
-}
-[[ "$(unshare -Ur chroot "$ROOTFS" /usr/bin/dpkg-query -W -f='${Status}' xfce4-terminal 2>/dev/null || true)" == 'install ok installed' ]] || {
-    echo "build-glibc-iso: xfce4-terminal is not fully configured" >&2
-    exit 1
-}
 
 # A cached Debian staging root may predate the dbus package addition. The
 # dbus-daemon package alone provides dbus.socket, but not dbus.service.
@@ -323,6 +298,26 @@ fi
     exit 1
 }
 
+# Existing cached roots can predate the udev package. Merely unmasking units
+# below does not install the daemon or the units needed to initialize NICs.
+if [[ ! -x "$ROOTFS/usr/lib/systemd/systemd-udevd" ||
+      ! -f "$ROOTFS/usr/lib/systemd/system/systemd-udev-trigger.service" ]]; then
+    printf '#!/bin/sh\nexit 101\n' > "$ROOTFS/usr/sbin/policy-rc.d"
+    chmod 755 "$ROOTFS/usr/sbin/policy-rc.d"
+    DEBIAN_FRONTEND=noninteractive LC_ALL=C unshare -Ur chroot "$ROOTFS" \
+        /usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false update
+    DEBIAN_FRONTEND=noninteractive LC_ALL=C unshare -Ur chroot "$ROOTFS" \
+        /usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false \
+        -y --no-install-recommends install udev
+    rm -f "$ROOTFS/usr/sbin/policy-rc.d"
+    prepare_host_resolver
+fi
+[[ -x "$ROOTFS/usr/lib/systemd/systemd-udevd" &&
+   -f "$ROOTFS/usr/lib/systemd/system/systemd-udev-trigger.service" ]] || {
+    echo "build-glibc-iso: udev daemon or trigger missing after installation" >&2
+    exit 1
+}
+
 # Cached images may lack debconf's interactive frontends. Install them in both
 # cached and freshly bootstrapped roots rather than suppressing debconf prompts.
 if [[ ! -x "$ROOTFS/usr/bin/dialog" ]] || ! unshare -Ur chroot "$ROOTFS" \
@@ -335,19 +330,23 @@ if [[ ! -x "$ROOTFS/usr/bin/dialog" ]] || ! unshare -Ur chroot "$ROOTFS" \
     rm -f "$ROOTFS/usr/sbin/policy-rc.d"
 fi
 
-# Cached roots predate the disk-install tooling. The live installer needs GRUB
-# for i386-pc, a partition editor, and mkfs.vfat for the future EFI path.
+# Cached roots predate the disk-install tooling. The live installer needs
+# BIOS and UEFI GRUB modules, partition tools, FAT support, and mtools.
 if [[ ! -x "$ROOTFS/usr/sbin/grub-install" ]] || \
    [[ ! -x "$ROOTFS/usr/sbin/fdisk" ]] || \
    [[ ! -x "$ROOTFS/usr/sbin/sfdisk" ]] || \
-   [[ ! -x "$ROOTFS/usr/sbin/mkfs.vfat" ]]; then
+   [[ ! -x "$ROOTFS/usr/sbin/mkfs.vfat" ]] || \
+   [[ ! -x "$ROOTFS/usr/bin/mcopy" ]] || \
+   [[ ! -d "$ROOTFS/usr/lib/grub/x86_64-efi" ]] || \
+   [[ ! -f "$ROOTFS/usr/share/consolefonts/Uni2-Terminus16.psf.gz" ]]; then
     printf '#!/bin/sh\nexit 101\n' > "$ROOTFS/usr/sbin/policy-rc.d"
     chmod 755 "$ROOTFS/usr/sbin/policy-rc.d"
     DEBIAN_FRONTEND=noninteractive LC_ALL=C unshare -Ur chroot "$ROOTFS" \
         /usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false update
     DEBIAN_FRONTEND=noninteractive LC_ALL=C unshare -Ur chroot "$ROOTFS" \
         /usr/bin/apt-get -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false \
-        -y --no-install-recommends install grub-common grub-pc fdisk dosfstools
+        -y --no-install-recommends install grub-common grub-pc grub-efi-amd64-bin \
+        fdisk dosfstools mtools console-setup-linux
     rm -f "$ROOTFS/usr/sbin/policy-rc.d"
 fi
 for tool in /usr/sbin/grub-install /usr/sbin/fdisk /usr/sbin/sfdisk /usr/sbin/mkfs.vfat; do
@@ -356,9 +355,10 @@ for tool in /usr/sbin/grub-install /usr/sbin/fdisk /usr/sbin/sfdisk /usr/sbin/mk
         exit 1
     }
 done
-
-# Fresh and cached roots both need the real XFCE power probe and AT-SPI service.
-bash "$ROOT/tools/prepare-xfce-services.sh" "$ROOTFS"
+[[ -x "$ROOTFS/usr/bin/mcopy" && -d "$ROOTFS/usr/lib/grub/x86_64-efi" ]] || {
+    echo "build-glibc-iso: missing UEFI GRUB or mtools support" >&2
+    exit 1
+}
 
 # Retain the static glibc BusyBox only as a rescue shell; systemd is PID 1.
 mkdir -p "$ROOTFS/usr/bin"
@@ -444,6 +444,8 @@ install -D -m 0755 "$ROOT/tools/axon-install-disk.sh" \
     "$ROOTFS/usr/local/sbin/axon-install"
 install -D -m 0755 "$ROOT/tools/axon-install-tui.sh" \
     "$ROOTFS/usr/local/bin/axon-install-tui"
+install -D -m 0755 "$ROOT/tools/axon-update-kernel.sh" \
+    "$ROOTFS/usr/local/sbin/axon-update-kernel"
 
 # AxonOS boot integration: Debian systemd is PID 1; BusyBox is only a static
 # rescue applet. All dynamic userland uses Debian glibc.
@@ -686,12 +688,15 @@ for name in (
 ):
     dropin = root / "etc/systemd/system" / (name + ".d/95-axon-console.conf")
     dropin.parent.mkdir(parents=True, exist_ok=True)
-    text = """[Service]
-StandardOutput=null
-StandardError=null
-RestartSec=30s
+    text = "[Service]\nRestartSec=30s\n"
+    if name == "systemd-sysusers.service":
+        # Keep sysusers diagnostics available when account-file or lock
+        # operations stall during early boot.
+        text += """StandardOutput=journal
+StandardError=journal
+Environment=SYSTEMD_LOG_TARGET=journal SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_COLOR=1 SYSTEMD_COLORS=1
 """
-    if name == "systemd-logind.service":
+    elif name == "systemd-logind.service":
         # Preserve the reason for login failures instead of discarding both
         # service output and systemd's own logind diagnostics.
         text += """StandardOutput=journal
@@ -704,12 +709,42 @@ Environment=SYSTEMD_LOG_TARGET=journal SYSTEMD_LOG_LEVEL=info SYSTEMD_LOG_COLOR=
         if name == "systemd-networkd.service":
             text += "Restart=no\n"
     else:
-        text += "Environment=SYSTEMD_LOG_TARGET=null SYSTEMD_LOG_LEVEL=emerg SYSTEMD_LOG_COLOR=1 SYSTEMD_COLORS=1\n"
+        text += """StandardOutput=null
+StandardError=null
+Environment=SYSTEMD_LOG_TARGET=null SYSTEMD_LOG_LEVEL=emerg SYSTEMD_LOG_COLOR=1 SYSTEMD_COLORS=1
+"""
     if name == "dbus.service":
         text += """ExecStart=
 ExecStart=/usr/bin/dbus-daemon --system --address=systemd: --nofork --nopidfile --systemd-activation --nosyslog
 """
     dropin.write_text(text)
+
+# These early-boot one-shot jobs can otherwise wait indefinitely on a stuck
+# filesystem or syscall. Bound both execution and termination so boot can
+# report the failed unit instead of remaining on an unbounded start job.
+for name in (
+    "systemd-sysusers.service",
+    "systemd-tmpfiles-setup-dev-early.service",
+    "systemd-tmpfiles-setup-dev.service",
+    "systemd-tmpfiles-setup.service",
+):
+    dropin = root / "etc/systemd/system" / (name + ".d/90-axon-startup-timeout.conf")
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    dropin.write_text("""[Service]
+TimeoutStartSec=30s
+TimeoutStopSec=5s
+SendSIGKILL=yes
+""")
+
+# There is no shell in the live boot environment. Keep sysusers' debug output
+# on the boot console so a photo of a failed boot includes its last operation.
+sysusers_console = root / "etc/systemd/system/systemd-sysusers.service.d/96-axon-console-debug.conf"
+sysusers_console.parent.mkdir(parents=True, exist_ok=True)
+sysusers_console.write_text("""[Service]
+StandardOutput=console
+StandardError=console
+Environment=SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_COLOR=0 SYSTEMD_COLORS=0
+""")
 
 # /dev/console aliases tty1, which already has a dedicated getty.
 console_getty = root / "etc/systemd/system/console-getty.service"
@@ -722,101 +757,7 @@ profile = root / "etc/profile.d/90-axon-terminal.sh"
 profile.parent.mkdir(parents=True, exist_ok=True)
 profile.write_text("""export SYSTEMD_URLIFY=0
 export SYSTEMD_PAGER=cat
-# Temporary post-X diagnostics: print automatically, even if input stopped.
-_axon_x_diagnostics() {
-    printf '\\n--- X diagnostic: startx status %s ---\\n' "$_axon_x_status"
-    grep '(EE)' /var/log/Xorg.0.log 2>/dev/null | tail -12
-    tail -18 /var/log/Xorg.0.log 2>/dev/null
-    dmesg | grep 'xdiag' | tail -35
-}
-startx() {
-    command startx "$@"
-    _axon_x_status=$?
-    _axon_x_diagnostics
-    return "$_axon_x_status"
-}
-startxfce4() {
-    command startxfce4 "$@"
-    _axon_x_status=$?
-    _axon_x_diagnostics
-    return "$_axon_x_status"
-}
 """)
-
-(root / "etc/X11").mkdir(parents=True, exist_ok=True)
-(root / "etc/X11/xorg.conf").write_text("""Section \"ServerFlags\"
-    Option \"AutoAddDevices\" \"false\"
-    Option \"AutoEnableDevices\" \"false\"
-    Option \"AutoAddGPU\" \"false\"
-    Option \"DontVTSwitch\" \"true\"
-    Option \"DontZap\" \"false\"
-EndSection
-
-Section \"Module\"
-    Disable \"glx\"
-    Disable \"dri\"
-    Disable \"dri2\"
-    Disable \"dri3\"
-    Disable \"glamoregl\"
-    Load \"shadow\"
-EndSection
-
-# Temporary compatibility: SysV SHM attach is not yet Linux-complete.
-Section \"Extensions\"
-    Option \"MIT-SHM\" \"Disable\"
-EndSection
-
-Section \"InputDevice\"
-    Identifier \"Keyboard0\"
-    Driver \"evdev\"
-    Option \"Device\" \"/dev/input/event0\"
-    Option \"GrabDevice\" \"false\"
-    Option \"XkbRules\" \"evdev\"
-    Option \"XkbModel\" \"pc105\"
-    Option \"XkbLayout\" \"us\"
-EndSection
-
-Section \"InputDevice\"
-    Identifier \"Mouse0\"
-    Driver \"evdev\"
-    Option \"Device\" \"/dev/input/event1\"
-    Option \"GrabDevice\" \"false\"
-EndSection
-
-Section \"Device\"
-    Identifier \"FB0\"
-    Driver \"fbdev\"
-    Option \"fbdev\" \"/dev/fb0\"
-    Option \"ShadowFB\" \"true\"
-    Option \"HWCursor\" \"false\"
-EndSection
-
-Section \"Monitor\"
-    Identifier \"Monitor0\"
-EndSection
-
-Section \"Screen\"
-    Identifier \"Screen0\"
-    Device \"FB0\"
-    Monitor \"Monitor0\"
-EndSection
-
-Section \"ServerLayout\"
-    Identifier \"Layout0\"
-    Screen 0 \"Screen0\"
-    InputDevice \"Keyboard0\" \"CoreKeyboard\"
-    InputDevice \"Mouse0\" \"CorePointer\"
-EndSection
-""")
-(root / "root/.xinitrc").parent.mkdir(parents=True, exist_ok=True)
-(root / "root/.xinitrc").write_text(
-    "#!/bin/sh\nexport XDG_SESSION_TYPE=x11\n"
-    "if [ -z \"$XDG_RUNTIME_DIR\" ]; then\n"
-    "    XDG_RUNTIME_DIR=$(mktemp -d /tmp/axonos-runtime-XXXXXXXXXX) || exit 1\n"
-    "    export XDG_RUNTIME_DIR\n"
-    "fi\n"
-    "exec dbus-run-session -- startxfce4\n")
-(root / "root/.xinitrc").chmod(0o755)
 (root / "usr/share/fonts").mkdir(parents=True, exist_ok=True)
 font = root / "usr/share/consolefonts/Uni2-Terminus16.psf.gz"
 if not font.is_file():
@@ -832,12 +773,9 @@ lines = shadow.read_text().splitlines()
 lines = ["root::1:0:99999:7:::" if line.startswith("root:") else line
          for line in lines]
 shadow.write_text("\n".join(lines) + "\n")
-(root / "usr/lib/xorg/modules/drivers/modesetting_drv.so").unlink(missing_ok=True)
 PY
 
-# Keep the packaged XFCE startup sequence, share one session bus, and bound
-# activation calls that can block the desktop. Fail closed on an unknown script.
-python3 "$ROOT/tools/patch-xfce-xinitrc.py" "$ROOTFS"
+"$ROOT/tools/slim-live-rootfs.sh" "$ROOTFS"
 
 # Keep the fully provisioned rootfs for subsequent `make iso` invocations.
 if [[ "$ROOTFS_EPHEMERAL" == 1 && ! -e "$CACHE_ROOTFS" ]]; then
@@ -846,15 +784,13 @@ if [[ "$ROOTFS_EPHEMERAL" == 1 && ! -e "$CACHE_ROOTFS" ]]; then
     echo "build-glibc-iso: cached Debian rootfs at $CACHE_ROOTFS"
 fi
 
-FBDEV="$ROOTFS/usr/lib/xorg/modules/drivers/fbdev_drv.so"
-[[ -f "$FBDEV" ]] && python3 "$ROOT/tools/patch-fbdev-drv.py" "$FBDEV"
 if find "$ROOTFS" \( -name 'ld-musl-x86_64.so.1' -o -name 'libc.musl-x86_64.so.1' \) -print -quit | grep . >/dev/null; then
     echo "build-glibc-iso: musl runtime remains in the staged root" >&2
     exit 1
 fi
 unshare -Ur chroot "$ROOTFS" /usr/lib/systemd/systemd --version >/dev/null
 unshare -Ur chroot "$ROOTFS" /usr/sbin/mke2fs -V >/dev/null 2>&1
-for binary in /usr/lib/systemd/systemd /usr/sbin/mke2fs /usr/lib/xorg/Xorg; do
+for binary in /usr/lib/systemd/systemd /usr/sbin/mke2fs; do
     ldd_output="$(unshare -Ur chroot "$ROOTFS" /usr/bin/ldd "$binary" 2>&1)"
     if grep 'not found' <<<"$ldd_output" >/dev/null; then
         echo "build-glibc-iso: unresolved glibc library in $binary" >&2
@@ -862,15 +798,6 @@ for binary in /usr/lib/systemd/systemd /usr/sbin/mke2fs /usr/lib/xorg/Xorg; do
     fi
 done
 
-bash "$ROOT/tools/prepare-xfce-assets.sh" "$ROOTFS"
-# xfdesktop 4.20.1 queries the desktop folder before it can create it.
-python3 "$ROOT/tools/prepare-xfce-desktop.py" "$ROOTFS"
-# Lightweight defaults are part of every image, not an opt-in session.
-python3 "$ROOT/tools/prepare-xfce-performance.py" "$ROOTFS"
-# Prepare caches after all font/icon packages and assets have been installed.
-bash "$ROOT/tools/prepare-xfce-caches.sh" "$ROOTFS"
-install -d "$ROOTFS/usr/local/bin"
-install -m 755 "$ROOT/tools/ax-xfce-check.sh" "$ROOTFS/usr/local/bin/ax-xfce-check"
 # The image ships the Debian/glibc archive only. Remove stale custom X11/Xeyes
 # test bundles from the cached root so they cannot leak into the ISO.
 rm -rf "$ROOTFS/opt/axonos-x11" "$ROOTFS/opt/axonos-xterm-xinit.tar.gz" \

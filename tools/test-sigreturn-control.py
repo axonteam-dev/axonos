@@ -20,10 +20,13 @@ program = r'''
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define MMIO_IDENTITY_LIMIT UINT64_MAX
 enum { SYS_rt_sigreturn = 15, SYS_resolve = 1000 };
 typedef struct {
+    char name[64];
+    uint64_t tid;
     uint64_t saved_user_r8, saved_user_r9, saved_user_r10, saved_user_r11;
     uint64_t saved_user_r12, saved_user_r13, saved_user_r14, saved_user_r15;
     uint64_t saved_user_rdi, saved_user_rsi, saved_user_rbp, saved_user_rbx;
@@ -34,6 +37,8 @@ typedef struct {
     uint64_t *saved_syscall_frame;
 } thread_t;
 static uint64_t syscall_user_rsp_saved_pc[1];
+static int xterm_pty_trace;
+static void klogprintf(const char *fmt, ...) { (void)fmt; }
 static int syscall_cpu_idx(void) { return 0; }
 static thread_t *current;
 static thread_t *thread_current(void) { return current; }
@@ -41,6 +46,11 @@ static uint64_t ret_err(int e) { return (uint64_t)-(int64_t)e; }
 static int copy_from_user_raw(void *to, const void *from, size_t n) {
     memcpy(to, from, n); return 0;
 }
+static size_t fpu_signal_image_size(void) { return 512; }
+static int fpu_signal_restore(const void *p, size_t n) { (void)p; (void)n; return 0; }
+static void fpu_signal_reset(void) {}
+static void *kmalloc(size_t n) { return malloc(n); }
+static void kfree(void *p) { free(p); }
 ''' + types + "\n" + rebuild + "\n" + prepare + r'''
 _Static_assert(offsetof(k_ucontext_t, uc_stack_ss_flags) == 24, "Linux stack_t flags offset");
 _Static_assert(offsetof(k_ucontext_t, uc_stack_ss_size) == 32, "Linux stack_t size offset");

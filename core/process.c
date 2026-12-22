@@ -755,11 +755,7 @@ int process_signal_has_unblocked_thread(process_t *p, int sig) {
     return 0;
 }
 
-int process_signal_targets(process_t *caller, int pid, int sig) {
-    process_t *matched[PROCESS_TABLE_MAX];
-    int mcount = process_collect_signal_targets(caller, pid, matched,
-                                                 PROCESS_TABLE_MAX);
-
+static int process_signal_list(process_t **matched, int mcount, int sig) {
     int count = 0;
     /* Linux kill(2): deliver to every live thread in the thread group. */
     for (int mi = 0; mi < mcount; ++mi) {
@@ -788,6 +784,33 @@ int process_signal_targets(process_t *caller, int pid, int sig) {
         }
     }
     return count;
+}
+
+int process_signal_targets(process_t *caller, int pid, int sig) {
+    process_t *matched[PROCESS_TABLE_MAX];
+    int mcount = process_collect_signal_targets(caller, pid, matched,
+                                                 PROCESS_TABLE_MAX);
+    return process_signal_list(matched, mcount, sig);
+}
+
+/* Terminal-generated signals target a foreground pgrp in the tty's session.
+ * Unlike kill(-pgid), pgid 1 must not be interpreted as kill(-1). */
+int process_signal_tty_pgrp(int pgid, int sid, int sig) {
+    process_t *matched[PROCESS_TABLE_MAX];
+    unsigned long flags;
+    int count = 0;
+    if (pgid <= 0 || sid <= 0 || sig <= 0 || sig > 63)
+        return 0;
+    acquire_irqsave(&process_lock, &flags);
+    for (int i = 0; i < PROCESS_TABLE_MAX; i++) {
+        process_t *p = process_table[i];
+        if (p && p->state == PROCESS_ALIVE && p->leader &&
+            p->leader->state != THREAD_TERMINATED &&
+            p->pgid == pgid && p->sid == sid)
+            matched[count++] = p;
+    }
+    release_irqrestore(&process_lock, flags);
+    return process_signal_list(matched, count, sig);
 }
 
 #ifndef SIGALRM

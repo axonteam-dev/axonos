@@ -1976,12 +1976,19 @@ void thread_proc_env_inherit(thread_t *child, thread_t *parent) {
 }
 
 void thread_proc_exe_set(thread_t *t, const char *path) {
+        char resolved[4096];
         if (!t)
                 return;
         if (!path) {
                 t->proc_exe[0] = '\0';
                 return;
         }
-        strncpy(t->proc_exe, path, sizeof(t->proc_exe) - 1);
+        /* proc/<pid>/exe names the executable, not the symlink passed to exec.
+         * Programs locating adjacent libraries (Firefox's XPCOM glue) rely on
+         * the resolved target here. Keep the original on resolution failure. */
+        const char *target = path;
+        if (fs_resolve_symlink_path(path, resolved, sizeof(resolved)) == 0)
+                target = resolved;
+        strncpy(t->proc_exe, target, sizeof(t->proc_exe) - 1);
         t->proc_exe[sizeof(t->proc_exe) - 1] = '\0';
 }

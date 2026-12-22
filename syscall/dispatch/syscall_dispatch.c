@@ -730,6 +730,10 @@ static int mmap_failure_trace;
 static unsigned mmap_failure_trace_count;
 /* Explicitly enabled only for disposable journald investigations. */
 static int journal_syscall_trace;
+/* Opt-in probe for native DNS-over-TCP; the legacy bridge remains default
+ * until ordinary TCP and resolver interoperability have been tested. */
+static int dns_tcp_native_probe;
+static int xterm_pty_trace;
 
 void syscall_configure_init_trace(const char *cmdline) {
     if (!cmdline)
@@ -748,6 +752,12 @@ void syscall_configure_init_trace(const char *cmdline) {
         if ((size_t)(p - start) == sizeof("journal.trace=1") - 1 &&
             memcmp(start, "journal.trace=1", sizeof("journal.trace=1") - 1) == 0)
             journal_syscall_trace = 1;
+        if ((size_t)(p - start) == sizeof("dns.tcp_native=1") - 1 &&
+            memcmp(start, "dns.tcp_native=1", sizeof("dns.tcp_native=1") - 1) == 0)
+            dns_tcp_native_probe = 1;
+        if ((size_t)(p - start) == sizeof("xterm.pty_trace=1") - 1 &&
+            memcmp(start, "xterm.pty_trace=1", sizeof("xterm.pty_trace=1") - 1) == 0)
+            xterm_pty_trace = 1;
     }
 }
 
@@ -10519,6 +10529,23 @@ static int path_is_dev_tty(const char *path) {
     return path && (strcmp(path, "/dev/tty") == 0 || strcmp(path, "/tty") == 0);
 }
 
+static void syscall_pty_trace_ctty(thread_t *cur, struct fs_file *f, int flags) {
+    if (xterm_pty_trace && cur && f && strstr(cur->name, "xterm") &&
+        pty_is_file(f) && f->path && strncmp(f->path, "/dev/pts/", 9) == 0) {
+        static unsigned trace_left = 40;
+        if (trace_left) {
+            trace_left--;
+            kprintf("xterm-ctty: tid=%llu pid=%d sid=%d pgid=%d tty=%d pty=%d owner=%d flags=0x%x path=%s\n",
+                    (unsigned long long)cur->tid,
+                    cur->process ? (int)cur->process->pid : (int)cur->tid,
+                    cur->process ? cur->process->sid : cur->sid,
+                    cur->process ? (int)cur->process->pgid : cur->pgid,
+                    cur->attached_tty, cur->attached_pty,
+                    pty_get_controlling_sid(f), flags, f->path);
+        }
+    }
+}
+
 static int thread_has_ctty(const thread_t *t) {
     return t && (t->attached_tty >= 0 || t->attached_pty >= 0);
 }
@@ -11035,6 +11062,9 @@ static uint64_t signal_pick_handler_rsp(thread_t *cur, const user_sigaction_t *s
     if (!cur->sas_ss_sp || cur->sas_ss_size < MINSIGSTKSZ_AXON) return normal_rsp;
     uint64_t top = cur->sas_ss_sp + cur->sas_ss_size;
     if (top <= cur->sas_ss_sp || top > (uint64_t)MMIO_IDENTITY_LIMIT) return normal_rsp;
+    /* A nested SA_ONSTACK handler must extend the current frame, not reset
+     * RSP to the top and overwrite the interrupted handler's signal frame. */
+    if (normal_rsp > cur->sas_ss_sp && normal_rsp <= top) return normal_rsp;
     return top;
 }
 
@@ -11082,9 +11112,13 @@ static int sigwait_begin_pselect6(thread_t *t, uint64_t arg6) {
     return sigwait_begin_set(t, (const void *)(uintptr_t)pack.ss, (size_t)pack.ss_len);
 }
 
-/* poll/select family is ERESTARTNOHAND: SA_RESTART does not replay them. */
+/* poll/select family and context restoration must never be replayed here. */
 static int syscall_is_norestart(uint64_t nr) {
     switch ((int)nr) {
+    /* Its return value belongs to the restored context, not rt_sigreturn.
+     * Replaying 15 at the restored syscall site treats an ordinary user stack
+     * as a signal frame when another signal arrives in the return epilogue. */
+    case SYS_rt_sigreturn:
     case SYS_poll:
     case SYS_select:
     case 232: /* epoll_wait */
@@ -11176,6 +11210,19 @@ static uintptr_t signal_write_rt_frame(thread_t *cur, int sig, const user_sigact
     uintptr_t sp = (uintptr_t)old_rsp;
     if (sp > X86_REDZONE)
         sp -= X86_REDZONE;
+    size_t fp_size = fpu_signal_image_size();
+    if (!fp_size || sp < fp_size + 64u + RT_SIGFRAME_SIZE + 8u)
+        return 0;
+    uintptr_t fp_user = (sp - fp_size) & ~(uintptr_t)63u;
+    void *fp_raw = kmalloc(fp_size + 63u);
+    if (!fp_raw) return 0;
+    void *fp_image = (void *)(((uintptr_t)fp_raw + 63u) & ~(uintptr_t)63u);
+    int fp_rc = fpu_signal_save(fp_image, fp_size);
+    if (fp_rc == 0)
+        fp_rc = copy_to_user_safe((void *)fp_user, fp_image, fp_size);
+    kfree(fp_raw);
+    if (fp_rc != 0) return 0;
+    sp = fp_user;
     /*
      * Linux get_sigframe(): sp = round_down(sp - frame_size, 16) - 8.
      * x86-64 SysV requires RSP%16==8 on handler entry (as after CALL). Aligning
@@ -11190,6 +11237,8 @@ static uintptr_t signal_write_rt_frame(thread_t *cur, int sig, const user_sigact
     k_ucontext_t uc;
     memset(&uc, 0, sizeof(uc));
     uc.uc_mcontext = *sc;
+    uc.uc_mcontext.fpstate = fp_user;
+    uc.uc_flags = fp_size > 512u ? 1u : 0u; /* UC_FP_XSTATE */
     uc.uc_mcontext.cs = 0x1B;
     uc.uc_mcontext.gs = 0;
     uc.uc_mcontext.fs = 0;
@@ -11216,6 +11265,17 @@ static uintptr_t signal_write_rt_frame(thread_t *cur, int sig, const user_sigact
                           &sa->restorer, sizeof(sa->restorer)) != 0)
         return 0;
 
+    if (xterm_pty_trace && strstr(cur->name, "Xorg")) {
+        static unsigned xorg_signal_frame_traces;
+        if (xorg_signal_frame_traces++ < 128)
+            klogprintf("xorg-signal-frame: tid=%llu sig=%d frame=%#llx uc=%#llx rip=%#llx rsp=%#llx handler=%#llx flags=%#llx\n",
+                (unsigned long long)cur->tid, sig,
+                (unsigned long long)frame_start,
+                (unsigned long long)(frame_start + RT_SIGFRAME_UC_OFF),
+                (unsigned long long)sc->rip, (unsigned long long)sc->rsp,
+                (unsigned long long)(uintptr_t)sa->handler,
+                (unsigned long long)sa->flags);
+    }
     return frame_start;
 }
 
@@ -11749,7 +11809,7 @@ static void process_uid_all_cap_transition(process_t *p, uid_t old_euid,
 static int syscall_namespace_flags_allowed(thread_t *cur, uint64_t flags)
 {
     if (flags & AXON_CLONE_NEWUSER)
-        return EOPNOTSUPP; /* uid/gid mapping is not implemented */
+        return EINVAL; /* Linux without CONFIG_USER_NS; mapping is not implemented */
     if ((flags & AXON_CLONE_NEWNS_MASK) &&
         !syscall_task_capable(cur, AXON_CAP_SYS_ADMIN))
         return EPERM; /* CAP_SYS_ADMIN */
@@ -13763,7 +13823,7 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
         case SYS_unshare: {
             uint64_t flags = a1;
             if (flags & ~AXON_CLONE_NEWNS_MASK) return ret_err(EINVAL);
-            if (flags & AXON_CLONE_NEWUSER) return ret_err(EOPNOTSUPP);
+            if (flags & AXON_CLONE_NEWUSER) return ret_err(EINVAL);
             if ((flags & (AXON_CLONE_NEWNS_MASK & ~AXON_CLONE_NEWUSER)) &&
                 (!cur->process || !(cur->process->cap_effective & (1ULL << 21))))
                 return ret_err(EPERM); /* CAP_SYS_ADMIN */
@@ -16002,6 +16062,23 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
             int sig = (int)a3;
             if (sig < 0 || sig > 63) return ret_err(EINVAL);
             thread_t *target = syscall_find_tgkill_target(tgid, tid);
+            if (xterm_pty_trace && sig == SIGABRT && cur->name[0] &&
+                strstr(cur->name, "firefox")) {
+                static unsigned firefox_abort_trace_count;
+                if (firefox_abort_trace_count++ < 8) {
+                    uint64_t stack[4] = {0};
+                    int stack_ok = copy_from_user_raw(stack,
+                        (const void *)(uintptr_t)cur->saved_user_rsp, sizeof(stack)) == 0;
+                    klogprintf("firefox-abort: pid=%llu tid=%llu tgid=%d target_tid=%d found=%d rip=%#llx rsp=%#llx rbp=%#llx stack_ok=%d stack=%#llx,%#llx,%#llx,%#llx\n",
+                        (unsigned long long)process_pid(cur),
+                        (unsigned long long)linux_task_tid(cur), tgid, tid, target != NULL,
+                        (unsigned long long)cur->saved_user_rip,
+                        (unsigned long long)cur->saved_user_rsp,
+                        (unsigned long long)cur->saved_user_rbp, stack_ok,
+                        (unsigned long long)stack[0], (unsigned long long)stack[1],
+                        (unsigned long long)stack[2], (unsigned long long)stack[3]);
+                }
+            }
             if (tgid == 1 && sig == 6) {
                 klogprintf_logonly("tgkill-abrt-trace: caller_pid=%llu caller_tid=%llu caller_linux_tid=%llu tgid=%d tid=%d target=%p target_pid=%llu target_tid=%llu target_state=%d pending=%#llx mask=%#llx\n",
                     (unsigned long long)process_pid(cur),
@@ -17069,7 +17146,7 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                 uint32_t dst_ip_be = be32(to.sin_addr);
                 uint16_t dport = be16(to.sin_port);
                 /* glibc may try TCP to 127.0.0.1/127.0.0.53 :53 first; bridge to real nameserver over UDP. */
-                if (dport == 53u) {
+                if (dport == 53u && !dns_tcp_native_probe) {
                     if (net_ensure_ipv4() != 0) return ret_err(ENETDOWN);
                     uint32_t peer = dst_ip_be;
                     if ((dst_ip_be & 0xFF000000u) == 0x7F000000u) {
@@ -23342,6 +23419,7 @@ kfree(path);
                 f->flags = flags;
             int fd = thread_fd_alloc(f);
             if (fd < 0) { fs_file_free(f); kfree(path); return ret_err(fd == -23 ? ENFILE : EMFILE); }
+            syscall_pty_trace_ctty(cur, f, flags);
             syscall_pty_maybe_acquire_ctty(cur, f, flags);
             (void)fs_file_set_user_path(f, path);
             openrc_trace_deptree_open(cur, path, flags, fd);
@@ -23529,6 +23607,7 @@ kfree(path);
             if (cur->process)
                 cur->process->fd_cloexec[fd] =
                     (flags & 02000000) ? 1 : 0;
+            syscall_pty_trace_ctty(cur, f, flags);
             syscall_pty_maybe_acquire_ctty(cur, f, flags);
             (void)fs_file_set_user_path(f, path);
             openrc_trace_deptree_open(cur, path, flags, fd);
@@ -25845,7 +25924,9 @@ kfree(path);
             for (size_t i = 0; i < npages; i++) {
                 uint64_t page = addr + (uint64_t)i * pgsz;
                 if (!user_vma_overlaps_thread_range(cur, (uintptr_t)page, (size_t)pgsz))
-                    return ret_err(ENOMEM);
+                    /* A hole is a normal mincore result, not an allocator OOM.
+                     * Avoid synchronous serial output on repeated probes. */
+                    return (uint64_t)(-(int64_t)ENOMEM);
             }
 
             /* All pages covered by VMAs — fill residency vector. */
@@ -26195,6 +26276,34 @@ if (is_watch_proc(cur)) {
             if (copy_from_user_raw(&uc, (const void *)uc_ptr, sizeof(uc)) != 0)
                 return ret_err(EFAULT);
             k_sigcontext_t *sc = &uc.uc_mcontext;
+            if (sc->fpstate) {
+                size_t fp_size = fpu_signal_image_size();
+                if (!fp_size || (sc->fpstate & 63u) ||
+                    sc->fpstate < 0x200000ULL ||
+                    sc->fpstate > (uint64_t)MMIO_IDENTITY_LIMIT - fp_size)
+                    return ret_err(EFAULT);
+                void *fp_raw = kmalloc(fp_size + 63u);
+                if (!fp_raw) return ret_err(ENOMEM);
+                void *fp_image = (void *)(((uintptr_t)fp_raw + 63u) & ~(uintptr_t)63u);
+                int fp_rc = copy_from_user_raw(fp_image,
+                    (const void *)(uintptr_t)sc->fpstate, fp_size);
+                if (fp_rc == 0)
+                    fp_rc = fpu_signal_restore(fp_image, fp_size);
+                kfree(fp_raw);
+                if (fp_rc != 0) return ret_err(EFAULT);
+            } else {
+                /* Linux accepts a null fpstate as the initial FPU state. */
+                fpu_signal_reset();
+            }
+            if (xterm_pty_trace && strstr(cur->name, "Xorg")) {
+                static unsigned xorg_sigreturn_traces;
+                if (xorg_sigreturn_traces++ < 128 || !sc->rip || !sc->rsp)
+                    klogprintf("xorg-sigreturn: tid=%llu uc=%#llx rip=%#llx rsp=%#llx rax=%#llx flags=%#llx\n",
+                        (unsigned long long)cur->tid,
+                        (unsigned long long)uc_ptr,
+                        (unsigned long long)sc->rip, (unsigned long long)sc->rsp,
+                        (unsigned long long)sc->rax, (unsigned long long)sc->eflags);
+            }
             /* SYSCALL normally clobbers RCX/R11, but rt_sigreturn restores the
              * complete interrupted context, including arbitrary IRQ-time GPRs.
              * Keep them separate from the IRETQ RIP/RFLAGS control slots. */
@@ -27158,6 +27267,29 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
         }
     } else {
         ret = syscall_do_inner(num, a1, a2, a3, a4, a5, a6);
+    }
+    if (xterm_pty_trace && trace_t && strstr(trace_t->name, "xterm") &&
+        (num == SYS_open || num == SYS_openat)) {
+        static unsigned trace_left = 100;
+        const char *path_u = (const char *)(uintptr_t)(num == SYS_open ? a1 : a2);
+        char path[128];
+        size_t len = path_u ? user_strnlen_bounded(path_u, sizeof(path) - 1) : 0;
+        if (trace_left && len && len < sizeof(path) - 1 &&
+            copy_from_user_raw(path, path_u, len) == 0) {
+            path[len] = 0;
+            if (strncmp(path, "/dev/", 5) == 0) {
+                trace_left--;
+                thread_t *running = thread_current();
+                kprintf("xterm-pty: tid=%llu running=%llu pid=%d sid=%d tty=%d pty=%d path=%s flags=0x%llx rc=%lld\n",
+                        (unsigned long long)trace_t->tid,
+                        (unsigned long long)(running ? running->tid : 0),
+                        trace_t->process ? (int)trace_t->process->pid : (int)trace_t->tid,
+                        trace_t->process ? trace_t->process->sid : trace_t->sid,
+                        trace_t->attached_tty, trace_t->attached_pty, path,
+                        (unsigned long long)(num == SYS_open ? a2 : a3),
+                        (long long)(int64_t)ret);
+            }
+        }
     }
 #if defined(AXON_VTE_TRACE) && AXON_VTE_TRACE
     if (trace_t && strstr(trace_t->name, "vte-pty-probe") &&

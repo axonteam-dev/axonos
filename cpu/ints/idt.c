@@ -364,6 +364,16 @@ static void ud_fault_handler(cpu_registers_t* regs) {
                 }
 
                 dump("invalid opcode", "user", regs, 0, 0, true);
+                {
+                    thread_t *t = thread_current();
+                    klogprintf("user-sigill: tid=%llu name=%s rip=0x%llx rsp=0x%llx rbp=0x%llx rax=0x%llx\n",
+                        (unsigned long long)(t ? t->tid : 0),
+                        t && t->name[0] ? t->name : "(unknown)",
+                        (unsigned long long)regs->rip,
+                        (unsigned long long)regs->rsp,
+                        (unsigned long long)regs->rbp,
+                        (unsigned long long)regs->rax);
+                }
 #if defined(AXON_VTE_TRACE) && AXON_VTE_TRACE
                 {
                     thread_t *t = thread_current();
@@ -541,18 +551,20 @@ static int fault_try_user_identity_us(uint64_t cr2, uint64_t err) {
         if ((err & 1u) == 0)
                 return 0; /* not present — different path */
         uintptr_t a = (uintptr_t)cr2;
-        /* Soft-fix U=0 for user access in the low identity window.
-         * Instruction fetch (err bit4) is allowed when a tracked executable
-         * VMA covers the page — Linux maps those with U=1 at load; leftover
-         * demoted identity leaves after fork must not SIGSEGV _Fork return. */
+        /* An instruction fetch may only be repaired inside an executable
+         * VMA. Mere coverage is insufficient: this path also receives NX
+         * protection faults on legitimate, present anonymous JIT pages. */
         if (err & 0x10u) {
                 thread_t *t = thread_current();
+                uintptr_t start = 0, end = 0;
+                int prot = 0;
                 if (!t || t->ring != 3)
                         t = thread_get_current_user();
                 if (!t)
                         return 0;
-                if (!user_vma_covers_page(t->tid ? t->tid : 1, a) &&
-                    !(t->mm && user_vma_covers_page_mm(t->mm, a))) {
+                if (user_vma_lookup_after(t, a, &start, &end, NULL, &prot,
+                                          NULL, NULL) != 0 ||
+                    a < start || a >= end || !(prot & 4)) {
                         return 0;
                 }
         }
@@ -807,10 +819,9 @@ static void page_fault_handler(cpu_registers_t* regs) {
                 return;
         pfdbg("fallback", cr2, regs->error_code);
         if (user && fault_try_grow_user_heap(cr2)) return;
-        if (user && cr2 >= 0x10000ULL && cr2 < 0x200000ULL) {
-                if (map_page_2m(0, 0, PG_PRESENT | PG_RW | PG_US) == 0)
-                        return;
-        }
+        /* Never widen a low-address fault to a user-accessible 2 MiB
+         * identity mapping: that also grants access to the NULL page and
+         * unrelated physical memory. Mapped pages must be handled above. */
         /* Any other user fault: always visible (budget-limited). */
         if (user) {
                 extern thread_t *thread_current(void);

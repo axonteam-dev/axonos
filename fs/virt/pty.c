@@ -12,6 +12,7 @@
 #include <heap.h>
 #include <spinlock.h>
 #include <thread.h>
+#include <process.h>
 #include <stat.h>
 #include <stdio.h>
 
@@ -38,6 +39,7 @@
 #define TCS_ECHOE   0x00000010u
 #define TCS_ECHOK   0x00000020u
 #define TCS_ECHONL  0x00000040u
+#define TCS_NOFLSH  0x00000080u
 #define TCS_ECHOCTL 0x00000200u
 #define TCS_IEXTEN  0x00008000u
 #define PKT_FLUSHREAD  0x01u
@@ -52,6 +54,7 @@
 #define TCS_VEOF   4
 #define TCS_VTIME  5
 #define TCS_VMIN   6
+#define TCS_VSUSP  10
 
 #define TCS_CFLAG_DEF 0x00000CB7u /* CS8|CREAD|CLOCAL|B38400-ish */
 
@@ -320,6 +323,26 @@ static size_t pty_input_from_master(struct pty_pair *p, const char *src, size_t 
 			c = '\n';
 		else if ((iflag & TCS_INLCR) && c == '\n')
 			c = '\r';
+
+		if (lflag & TCS_ISIG) {
+			int sig = 0;
+			if (p->term_cc[TCS_VINTR] && c == p->term_cc[TCS_VINTR])
+				sig = 2; /* SIGINT */
+			else if (p->term_cc[TCS_VQUIT] && c == p->term_cc[TCS_VQUIT])
+				sig = 3; /* SIGQUIT */
+			else if (p->term_cc[TCS_VSUSP] && c == p->term_cc[TCS_VSUSP])
+				sig = 20; /* SIGTSTP */
+			if (sig) {
+				if (!(lflag & TCS_NOFLSH)) {
+					pty_ring_flush(&p->m2s);
+					pty_ring_flush(&p->s2m);
+					pty_packet_signal(p, PKT_FLUSHREAD | PKT_FLUSHWRITE);
+				}
+				pty_echo_char(p, c);
+				(void)process_signal_tty_pgrp(p->fg_pgrp, p->controlling_sid, sig);
+				continue;
+			}
+		}
 
 		if ((lflag & TCS_ICANON) && verase && c == verase) {
 			if (pty_ring_erase_last(&p->m2s) && (lflag & TCS_ECHO) && (lflag & TCS_ECHOE)) {

@@ -255,7 +255,9 @@ void evdev_ps2_keyboard_byte(uint8_t scancode)
 
 	if (!g_evdev_ready)
 		return;
-	if (scancode == 0xFA || scancode == 0xFE || scancode == 0xAA)
+	/* In translated set 1, 0xAA is left Shift release. BAT 0xAA is
+	 * handled during keyboard initialization, not filtered from key input. */
+	if (scancode == 0xFA || scancode == 0xFE)
 		return;
 	if (g_kbd_e1skip) {
 		g_kbd_e1skip--;

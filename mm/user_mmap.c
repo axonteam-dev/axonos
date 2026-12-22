@@ -761,8 +761,10 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
     }
     if (file_lazy) {
         if (user_vma_add_file(vtid, addr, len, prot & 7, mmap_vma_kind,
-                              file_lazy_f, file_lazy_off) != 0)
+                              file_lazy_f, file_lazy_off) != 0) {
+            (void)user_mmap_unmap_pages(tcur, addr, len);
             return user_mm_ret_err(USER_MM_ENOSPC);
+        }
         if (file_lazy_f && file_lazy_f->path &&
             strstr(file_lazy_f->path, "libcom_err.so") != NULL) {
             uint64_t pa = 0;
@@ -771,14 +773,17 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
         }
     } else if (eager_file) {
         if (user_vma_add_file(vtid, addr, len, prot & 7, mmap_vma_kind,
-                              eager_file, eager_file_off) != 0)
+                              eager_file, eager_file_off) != 0) {
+            (void)user_mmap_unmap_pages(tcur, addr, len);
             return user_mm_ret_err(USER_MM_ENOSPC);
+        }
     } else if (shared_anon) {
         if (user_vma_add_shared_anon(vtid, addr, len, prot & 7) != 0) {
             (void)user_mmap_unmap_pages(tcur, addr, len);
             return user_mm_ret_err(USER_MM_ENOSPC);
         }
     } else if (user_vma_add(vtid, addr, len, prot & 7, mmap_vma_kind) != 0) {
+        (void)user_mmap_unmap_pages(tcur, addr, len);
         return user_mm_ret_err(USER_MM_ENOSPC);
     }
 
@@ -887,7 +892,15 @@ uint64_t user_syscall_mremap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a
         !user_as_mmap_overlaps_kernel_heap(grow_at, (size_t)extra) &&
         !(tcur && user_as_mmap_overlaps_user_stack(tcur, grow_at,
                                                    (uintptr_t)extra, NULL))) {
-        if (user_mmap_install_pages(grow_at, (size_t)extra, top_limit, shared) == 0) {
+        if (old_file) {
+            /* New file pages must fault from the backing object at their
+             * corresponding offsets, not be eagerly replaced by zeroes. */
+            if (user_mmap_unmap_pages(tcur, grow_at, (size_t)extra) == 0 &&
+                user_vma_grow(tcur, old_addr, (size_t)old_len, (size_t)new_len) == 0) {
+                fs_file_free(old_file);
+                return (uint64_t)old_addr;
+            }
+        } else if (user_mmap_install_pages(grow_at, (size_t)extra, top_limit, shared) == 0) {
             user_as_mmap_memset_zero_chunked(grow_at, (size_t)extra);
             if (user_vma_grow(tcur, old_addr, (size_t)old_len, (size_t)new_len) == 0) {
                 if (old_file)
@@ -941,9 +954,15 @@ uint64_t user_syscall_mremap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a
         size_t n = 4096u;
         if (off + n > old_len)
             n = (size_t)(old_len - off);
-        (void)user_vma_fault_lazy_anon((uint64_t)old_addr + off);
-        if (mm_copy_from_user(tcur->mm, page, (uint64_t)old_addr + off, n) != 0)
-            continue;
+        /* mm_copy_from_user demand-faults absent pages itself. Calling the
+         * file fault handler unconditionally would refill present MAP_PRIVATE
+         * pages from disk and destroy the process's modifications. */
+        if (mm_copy_from_user(tcur->mm, page, (uint64_t)old_addr + off, n) != 0) {
+            (void)user_syscall_munmap(neu, new_len);
+            if (old_file)
+                fs_file_free(old_file);
+            return user_mm_ret_err(USER_MM_EFAULT);
+        }
         if (mm_copy_to_user(tcur->mm, share, neu + off, page, n) != 0) {
             (void)user_syscall_munmap(neu, new_len);
             if (old_file)

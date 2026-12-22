@@ -56,6 +56,15 @@ int main(void) {
     assert((l1[0] & PG_SOFT_COW) && !(l1[0] & PG_RW) && (l1[0] & PG_NX));
     assert((l1[1] & PG_RW) && (l1[1] & PG_NX));
     assert(l1[2] == 0 && l2[1] == 0);
+    /* A low-address JIT page must become read/execute, not remain writable. */
+    const uint64_t low = 0x0e000000ULL;
+    l3[0] = (uintptr_t)l2 | PG_PRESENT;
+    l2[low >> 21] = (uintptr_t)l1 | PG_PRESENT;
+    l1[0] = 0x34567000ULL | PG_PRESENT | PG_US | PG_RW | PG_SOFT_OWNED;
+    assert(user_map_mprotect_range(low, low + 0x1000, 5) == 0);
+    assert(!(l1[0] & PG_RW) && !(l1[0] & PG_NX));
+    assert(user_map_mprotect_range(low, low + 0x1000, 3) == 0);
+    assert((l1[0] & PG_RW) && (l1[0] & PG_NX));
     assert(user_map_mprotect_range(start + 4, start, 3) == -1);
     assert(user_map_mprotect_range(MMIO_IDENTITY_LIMIT, MMIO_IDENTITY_LIMIT, 3) == -1);
     puts("PASS: lazy mprotect skips absent tables and updates present COW pages");

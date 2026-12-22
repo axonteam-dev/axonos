@@ -39,7 +39,8 @@ static user_vma_t *user_vma_mm_storage(mm_t *mm, int create) {
     (void)create; return mm ? mm->vmas : NULL;
 }
 static void fs_file_get(fs_file *file) { file->refs++; }
-''' + section("static int user_vma_is_better_containing(", "int user_vma_add(") + section(
+''' + section("static int user_vma_is_better_containing(", "/* Commit the thread mirror") + section(
+    "static int user_vma_split_at_nolock(", "int user_vma_add(") + section(
     "int user_vma_set_prot(", "uintptr_t user_vma_max_mmap_like_end_nolock(") + r'''
 int main(void) {
     fs_file file = {2};

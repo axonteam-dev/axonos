@@ -20,6 +20,7 @@ program = r'''
 #define USER_VMA_KIND_SHM 2
 #define USER_VMA_KIND_MMAP_LAZY 3
 #define USER_VMA_KIND_ELF_LOAD 4
+#define USER_VMA_KIND_SHM_ANON 5
 typedef struct { int used, kind; uint64_t tid; uintptr_t addr; size_t len; } user_vma_t;
 typedef struct { user_vma_t *vmas; } mm_t;
 typedef struct { int tid; mm_t *mm; } thread_t;
@@ -57,6 +58,10 @@ int main(void) {
         .addr=0x8060000, .len=0x2000};
     assert(user_vma_find_unmapped(&child, 0x8009000, 0x8100000,
                                   0x1000, 0, 0x1000) == 0x8062000);
+    mm_vmas[1] = (user_vma_t){.used=1, .kind=USER_VMA_KIND_SHM_ANON,
+        .addr=0x8062000, .len=0x1000};
+    assert(user_vma_find_unmapped(&child, 0x8009000, 0x8100000,
+                                  0x1000, 0, 0x1000) == 0x8063000);
     puts("PASS: mmap gap search and NOREPLACE respect mm-only inherited VMAs");
 }
 '''

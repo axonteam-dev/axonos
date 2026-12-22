@@ -6,9 +6,6 @@
 #include <paging.h>
 #include <thread.h>
 
-#define USER_DATA_REGION_LO 0x200000ULL
-#define USER_DATA_REGION_HI ((uint64_t)0x10000000ULL)
-
 int user_map_unmap_range(uint64_t va_begin, uint64_t va_end) {
     if (va_end < va_begin) return -1;
     if (va_begin >= (uint64_t)MMIO_IDENTITY_LIMIT) return -1;
@@ -85,8 +82,6 @@ int user_map_mprotect_range(uint64_t va_begin, uint64_t va_end, int prot) {
         new_flags = PG_PRESENT | PG_US | PG_PS_2M;
         if (prot & 2) new_flags |= PG_RW;
         if (!(prot & 4)) new_flags |= PG_NX;
-        if (va_begin < USER_DATA_REGION_HI && va_end > USER_DATA_REGION_LO)
-            new_flags |= PG_RW;
     }
     for (uint64_t va = begin; va < end; va += PAGE_SIZE_2M) {
         uint64_t l4i = (va >> 39) & 0x1FF;

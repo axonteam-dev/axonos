@@ -281,7 +281,8 @@ void debug_serial_marker(const char *message) {
 }
 
 void oom_serial_notify(unsigned long long syscall_num, const char *name) {
-    const char msg[] = "\r\n[OOM] syscall=";
+    /* ENOMEM is not always exhaustion: mincore uses it for unmapped ranges. */
+    const char msg[] = "\r\n[ENOMEM] syscall=";
     int i;
     for (i = 0; msg[i]; i++) write_serial(msg[i]);
     char buf[24];

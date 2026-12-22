@@ -152,6 +152,7 @@ void process_posix_timers_flush_pid(uint64_t pid);
 uint64_t process_pid(const thread_t *thread);
 uint64_t process_ppid(const thread_t *thread);
 int process_signal_targets(process_t *caller, int pid, int sig);
+int process_signal_tty_pgrp(int pgid, int sid, int sig);
 int process_signal_has_unblocked_thread(process_t *process, int sig);
 /* Fill out[] with live PROCESS_ALIVE targets matching kill(2) pid rules.
  * Returns number of entries written (capped at out_max). */

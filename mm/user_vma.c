@@ -249,6 +249,56 @@ static int user_vma_add_nolock(uint64_t tid, uintptr_t addr, size_t len, int pro
     return -1;
 }
 
+/* Commit the thread mirror and authoritative mm index under one lock. */
+static int user_vma_add_indexed(uint64_t tid, uintptr_t addr, size_t len,
+                                int prot, int kind, struct fs_file *file,
+                                uint64_t file_off) {
+    thread_t *owner = thread_get((int)tid);
+    user_vma_t *vmas = owner && owner->mm ?
+        user_vma_mm_storage(owner->mm, 1) : NULL;
+    if (owner && owner->mm && !vmas)
+        return -1;
+    unsigned long fl;
+    user_vma_t *g = NULL, *m = NULL, *gfree = NULL, *mfree = NULL;
+    acquire_irqsave(&g_user_vma_lock, &fl);
+    for (int i = 0; i < USER_VMA_MAX; i++) {
+        user_vma_t *v = &g_user_vmas[i];
+        if (!v->used) { if (!gfree) gfree = v; continue; }
+        if (v->tid == tid && v->addr == addr && v->len == len && v->kind == kind)
+            g = v;
+    }
+    for (int i = 0; vmas && i < USER_VMA_MM_MAX; i++) {
+        user_vma_t *v = &vmas[i];
+        if (!v->used) { if (!mfree) mfree = v; continue; }
+        if (v->addr == addr && v->len == len && v->kind == kind)
+            m = v;
+    }
+    if ((!g && !gfree) || (vmas && !m && !mfree)) {
+        release_irqrestore(&g_user_vma_lock, fl);
+        return -1;
+    }
+    if (!g) g = gfree;
+    if (vmas && !m) m = mfree;
+    if (file) fs_file_get(file);
+    if (file && m) fs_file_get(file);
+    struct fs_file *gfile = !file && g->used ? g->file : file;
+    uint64_t goff = !file && g->used ? g->file_off : file_off;
+    struct fs_file *mfile = !file && m && m->used ? m->file : file;
+    uint64_t moff = !file && m && m->used ? m->file_off : file_off;
+    if (file && g->used && g->file) user_vma_drop_file_nolock(g);
+    *g = (user_vma_t){ .used = 1, .tid = tid, .addr = addr, .len = len,
+                       .prot = prot, .kind = kind, .file = gfile,
+                       .file_off = goff };
+    if (m) {
+        if (file && m->used && m->file) user_vma_drop_file_nolock(m);
+        *m = (user_vma_t){ .used = 1, .addr = addr, .len = len,
+                           .prot = prot, .kind = kind, .file = mfile,
+                           .file_off = moff };
+    }
+    release_irqrestore(&g_user_vma_lock, fl);
+    return 0;
+}
+
 static int user_vma_split_at_nolock(uint64_t tid, uintptr_t split_va) {
     user_vma_t *v = user_vma_find_containing_nolock(tid, split_va);
     if (!v) return 0;
@@ -420,15 +470,7 @@ static int user_vma_unmap_capacity_nolock(thread_t *owner,
 }
 
 int user_vma_add(uint64_t tid, uintptr_t addr, size_t len, int prot, int kind) {
-    unsigned long fl = 0;
-    int rc;
-    acquire_irqsave(&g_user_vma_lock, &fl);
-    rc = user_vma_add_nolock(tid, addr, len, prot, kind);
-    release_irqrestore(&g_user_vma_lock, fl);
-    thread_t *owner = thread_get((int)tid);
-    if (owner && owner->mm)
-        (void)user_vma_add_mm(owner->mm, addr, len, prot, kind);
-    return rc;
+    return user_vma_add_indexed(tid, addr, len, prot, kind, NULL, 0);
 }
 
 /* Commit both indexes together: fork and kernel copy_to_user consult the
@@ -1292,7 +1334,18 @@ int user_vma_lookup_after(thread_t *runner, uintptr_t addr,
     acquire_irqsave(&g_user_vma_lock, &fl);
     if (runner)
         best = user_vma_find_fault_nolock(runner, addr);
-    if (!best) {
+    user_vma_t *mm_vmas = runner ? user_vma_mm_storage(runner->mm, 0) : NULL;
+    if (!best && mm_vmas) {
+        /* An mm-scoped hole remains a hole even if a thread mirror is stale.
+         * Search the same authoritative table for the next mapping. */
+        for (int i = 0; i < USER_VMA_MM_MAX; i++) {
+            user_vma_t *v = &mm_vmas[i];
+            if (!v->used || v->addr + v->len <= addr)
+                continue;
+            if (!best || v->addr < best->addr)
+                best = v;
+        }
+    } else if (!best) {
         for (int i = 0; i < USER_VMA_MAX; i++) {
             if (!g_user_vmas[i].used)
                 continue;
@@ -1373,57 +1426,7 @@ int user_vma_add_file(uint64_t tid, uintptr_t addr, size_t len, int prot, int ki
     if (kind != USER_VMA_KIND_MMAP_LAZY && kind != USER_VMA_KIND_ELF_LOAD &&
         kind != USER_VMA_KIND_MMAP && kind != USER_VMA_KIND_SHM)
         kind = USER_VMA_KIND_MMAP_LAZY;
-    unsigned long fl = 0;
-    int rc;
-    acquire_irqsave(&g_user_vma_lock, &fl);
-    rc = user_vma_add_nolock(tid, addr, len, prot, kind);
-    if (rc == 0) {
-        user_vma_t *v = NULL;
-        /* Attaching to a containing reservation here loses the actual file
-         * mapping. Require the entry created/reused by add_nolock above. */
-        for (int i = 0; i < USER_VMA_MAX; i++) {
-            if (g_user_vmas[i].used && g_user_vmas[i].tid == tid &&
-                g_user_vmas[i].addr == addr && g_user_vmas[i].len == len &&
-                g_user_vmas[i].kind == kind) {
-                v = &g_user_vmas[i];
-                break;
-            }
-        }
-        if (!v) {
-            rc = -1;
-        } else {
-            if (v->file)
-                user_vma_drop_file_nolock(v);
-            fs_file_get(file);
-            v->file = file;
-            v->file_off = file_off;
-        }
-    }
-    release_irqrestore(&g_user_vma_lock, fl);
-    if (rc == 0) {
-        thread_t *owner = thread_get((int)tid);
-        if (owner && owner->mm) {
-            (void)user_vma_add_mm(owner->mm, addr, len, prot, kind);
-            user_vma_t *vmas = user_vma_mm_storage(owner->mm, 0);
-            if (vmas) {
-                unsigned long fl2 = 0;
-                acquire_irqsave(&g_user_vma_lock, &fl2);
-                for (int i = 0; i < USER_VMA_MM_MAX; i++) {
-                    if (!vmas[i].used || vmas[i].addr != addr || vmas[i].len != len ||
-                        vmas[i].kind != kind)
-                        continue;
-                    if (vmas[i].file)
-                        user_vma_drop_file_nolock(&vmas[i]);
-                    fs_file_get(file);
-                    vmas[i].file = file;
-                    vmas[i].file_off = file_off;
-                    break;
-                }
-                release_irqrestore(&g_user_vma_lock, fl2);
-            }
-        }
-    }
-    return rc;
+    return user_vma_add_indexed(tid, addr, len, prot, kind, file, file_off);
 }
 
 /*

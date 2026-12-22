@@ -2075,6 +2075,12 @@ static int procfs_open(const char *path, struct fs_file **out_file) {
 					h->file_id = 0;
 					f->type = FS_TYPE_REG;
 					f->size = procfs_link_target_len(h);
+					/* This is a link, not kind-3 cmdline. Falling
+					 * through replaces its size with cmdline length,
+					 * truncating readlink's executable path. */
+					f->driver_private = h;
+					*out_file = f;
+					return 0;
 				} else if (strncmp(rest, "mountinfo", 9) == 0 && rest[9] == '\0') {
 					/* /proc/self/mountinfo == /proc/mountinfo (lsblk needs it) */
 					h->kind = 7; h->file_id = 19; f->type = FS_TYPE_REG; f->size = 0;

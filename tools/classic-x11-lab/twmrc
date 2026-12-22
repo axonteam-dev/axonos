@@ -1,0 +1,31 @@
+RandomPlacement
+DecorateTransients
+TitleFont "fixed"
+BorderWidth 2
+Color {
+    DefaultForeground "black"
+    DefaultBackground "white"
+    TitleForeground "white"
+    TitleBackground "#008080"
+    BorderColor "#006060"
+}
+
+Function "move-or-raise" { f.move f.deltastop f.raise }
+Button1 = : title : f.function "move-or-raise"
+Button2 = : title : f.raiselower
+
+Button1 = : root : f.menu "main"
+Button3 = : root : f.menu "main"
+
+menu "main" {
+    "AxonOS"  f.title
+    "Terminal" f.exec "xterm &"
+    "Firefox" f.exec "firefox &"
+    "Clock" f.exec "xclock &"
+    "X Logo" f.exec "xlogo &"
+    "Mailbox" f.exec "xbiff &"
+    "Manuals" f.exec "xman &"
+    "Load" f.exec "xload &"
+    "" f.nop
+    "Refresh" f.refresh
+}

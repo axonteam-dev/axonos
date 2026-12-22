@@ -62,6 +62,11 @@ static int heap_ptr_is_kmalloc(void *p) { (void)p; return 1; }
 static void acquire(lock_t *l) { (void)l; }
 static void release(lock_t *l) { (void)l; }
 static void ramfs_inode_changed(struct ramfs_node *n) { n->generation++; }
+/* This fixture exercises backing storage, not real page-cache coherence. */
+#define PAGECACHE_ID_RAMFS(ino) (ino)
+static void pagecache_zero_from(unsigned long id, size_t offset) {
+    (void)id; (void)offset;
+}
 typedef struct { unsigned euid; unsigned long linux_tgid; } thread_t;
 static thread_t *ramfs_cred(void) { return NULL; }
 static int ramfs_capable(thread_t *t, int cap) { (void)t; (void)cap; return 0; }

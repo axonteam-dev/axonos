@@ -169,19 +169,11 @@ void exec_boot_ensure_stdio(thread_t *ut) {
         }
     }
 
-    if (ut->fds[0] && pty_is_file(ut->fds[0])) {
-        int idx = pty_get_index(ut->fds[0]);
-        ut->attached_pty = idx;
-        ut->attached_tty = -1;
-        if (ut->sid > 0)
-            pty_set_controlling_sid(ut->fds[0], ut->sid);
-        if (ut->pgid > 0)
-            (void)pty_set_fg_pgrp(ut->fds[0], ut->pgid);
-        devel_printf("stdio-pty: tid=%llu path=%s pty=%d sid=%d pgid=%d\n",
-            (unsigned long long)(ut->tid ? ut->tid : 1),
-            ut->fds[0]->path ? ut->fds[0]->path : "?",
-            idx, ut->sid, ut->pgid);
-    } else if (ut->fds[0] && devfs_is_tty_file(ut->fds[0])) {
+    /* exec preserves the controlling terminal; stdin being a PTY (including
+     * a master or a slave opened with O_NOCTTY) does not acquire or transfer
+     * one, nor change its foreground process group. */
+    if (ut->fds[0] && !pty_is_file(ut->fds[0]) &&
+        devfs_is_tty_file(ut->fds[0])) {
         int tty = devfs_get_tty_index_from_file(ut->fds[0]);
         if (tty < 0)
             tty = devfs_get_active();
@@ -2840,9 +2832,6 @@ static int kernel_execve_into_mm(const char *path, const char *const argv[],
         /* Set foreground so Ctrl+C terminates this process when waiting */
         if (cur_user->attached_tty >= 0) {
             devfs_set_tty_fg_pgrp(cur_user->attached_tty, cur_user->pgid);
-        } else if (cur_user->attached_pty >= 0 && cur_user->fds[0] &&
-                   pty_is_file(cur_user->fds[0])) {
-            (void)pty_set_fg_pgrp(cur_user->fds[0], cur_user->pgid);
         }
         if (cur_user->kernel_stack) {
             tss_set_rsp0(cur_user->kernel_stack);

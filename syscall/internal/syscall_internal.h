@@ -68,12 +68,8 @@ extern void kprintf(const char *fmt, ...);
 extern uint64_t virt_to_phys(uint64_t va);
 extern void syscall_entry64(void);
 extern void user_thread_entry(void);
-extern uint64_t syscall_user_rsp_saved;
-extern uint64_t syscall_kernel_rsp0;
-extern uint64_t syscall_kernel_rsp0_by_apic[256];
 extern uint64_t syscall_user_return_rip;
 extern uint64_t syscall_user_return_rax;
-extern uint64_t syscall_exit_to_shell_flag;
 enum { MSR_EFER=0xC0000080u, MSR_STAR=0xC0000081u, MSR_LSTAR=0xC0000082u, MSR_FMASK=0xC0000084u, MSR_FS_BASE=0xC0000100u };
 static inline uint64_t msr_read_u64(uint32_t msr){uint32_t lo,hi;__asm__ volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(msr));return ((uint64_t)hi<<32)|lo;}
 static inline void msr_write_u64(uint32_t msr,uint64_t v){uint32_t lo=(uint32_t)v,hi=(uint32_t)(v>>32);__asm__ volatile("wrmsr"::"a"(lo),"d"(hi),"c"(msr));}

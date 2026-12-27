@@ -16,6 +16,7 @@
 #define USER_MM_EIO      5
 #define USER_MM_EROFS   30
 #define USER_MM_EACCES  13
+#define USER_MM_EEXIST  17
 #endif
 
 /* Syscall return encoding: negative int64_t errno. */

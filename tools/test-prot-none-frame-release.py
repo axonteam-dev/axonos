@@ -19,6 +19,7 @@ program = r'''
 #define _GNU_SOURCE
 #include <assert.h>
 #include <stdint.h>
+#include "user_layout.h"
 #include <stddef.h>
 #include <sys/mman.h>
 #include <string.h>
@@ -29,6 +30,7 @@ program = r'''
 #define USER_DATA_REGION_LO 0x200000ULL
 #define USER_DATA_REGION_HI 0x10000000ULL
 #define PG_PRESENT 1ULL
+#define PG_GLOBAL (1ULL << 8)
 #define PG_RW 2ULL
 #define PG_US 4ULL
 #define PG_PS_2M 128ULL
@@ -124,5 +126,7 @@ with tempfile.TemporaryDirectory(prefix="axon-prot-none-", dir="/tmp/opencode") 
     c = Path(tmp) / "test.c"
     exe = Path(tmp) / "test"
     c.write_text(program)
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)], check=True)
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-iquote", str(Path(__file__).resolve().parents[1] / "inc"),
+                    str(c), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

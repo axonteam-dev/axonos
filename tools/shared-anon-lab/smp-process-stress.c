@@ -4,6 +4,9 @@
 #ifndef WAIT_ANY
 #define WAIT_ANY 0
 #endif
+#ifndef TEST_AFFINITY
+#define TEST_AFFINITY 0
+#endif
 
 static long call6(long n, long a, long b, long c, long d, long e, long f)
 {
@@ -52,12 +55,24 @@ __attribute__((force_align_arg_pointer)) void _start(void)
         }
         if (pid == 0) {
             SAY("SHARED_LAB child started\n");
+            unsigned required = 1u << i;
+            if (TEST_AFFINITY) {
+                uint64_t mask = required;
+                if (call6(203, 0, sizeof(mask), (long)&mask, 0, 0, 0) != 0)
+                    finish(255);
+                mask = 0;
+                if (call6(204, 0, sizeof(mask), (long)&mask, 0, 0, 0) != sizeof(mask) ||
+                    mask != required)
+                    finish(255);
+            }
             unsigned seen = 0;
             for (unsigned j = 0; j < 1000; ++j) {
                 uint32_t cpu = 99;
                 if (call6(309, (long)&cpu, 0, 0, 0, 0, 0) != 0 || cpu >= 4)
                     finish(255);
                 seen |= 1u << cpu;
+                if (TEST_AFFINITY && seen != required)
+                    finish(255);
                 if (call6(39, 0, 0, 0, 0, 0, 0) <= 0)
                     finish(255);
                 (void)call6(24, 0, 0, 0, 0, 0, 0);

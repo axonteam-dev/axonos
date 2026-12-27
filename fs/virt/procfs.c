@@ -698,6 +698,50 @@ static ssize_t procfs_show_status(char *buf, size_t size, void *priv) {
     return (ssize_t)w;
 }
 
+/* Snapshot the calling process's VMAs at open, so short reads retain offsets.
+ * Until procfs has ptrace access checks, do not expose another process's maps. */
+static int procfs_self_maps(struct procfs_handle *h, int pid) {
+    thread_t *t = thread_get_current_user();
+    if (!t || !t->mm || procfs_tgid(t) != pid)
+        return -1;
+    uintptr_t cursor = 0, start, end;
+    size_t capacity = 0;
+    int kind, prot;
+    struct fs_file *backing;
+    uint64_t offset;
+    while (user_vma_lookup_after(t, cursor, &start, &end, &kind, &prot,
+                                 &backing, &offset) == 0) {
+        const char *path = backing && backing->path ? backing->path : "";
+        if (!backing && start < t->user_stack_limit && end >= t->user_stack_limit)
+            path = "[stack]";
+        size_t needed = h->cache_len + strlen(path) + 128;
+        if (needed > capacity) {
+            size_t next = capacity ? capacity * 2 : 4096;
+            if (next < needed) next = needed;
+            char *grown = krealloc(h->cache, next);
+            if (!grown) {
+                if (backing) fs_file_free(backing);
+                return -1;
+            }
+            h->cache = grown;
+            capacity = next;
+        }
+        int shared = kind == USER_VMA_KIND_SHM || kind == USER_VMA_KIND_SHM_ANON;
+        int n = snprintf(h->cache + h->cache_len, capacity - h->cache_len,
+                         "%08llx-%08llx %c%c%c%c %08llx 00:00 0 %s\n",
+                         (unsigned long long)start, (unsigned long long)end,
+                         prot & 1 ? 'r' : '-', prot & 2 ? 'w' : '-',
+                         prot & 4 ? 'x' : '-', shared ? 's' : 'p',
+                         (unsigned long long)offset, path);
+        if (backing) fs_file_free(backing);
+        if (end <= cursor || n <= 0 || (size_t)n >= capacity - h->cache_len)
+            return -1;
+        h->cache_len += (size_t)n;
+        cursor = end;
+    }
+    return 0;
+}
+
 static ssize_t procfs_show_statm(char *buf, size_t size, void *priv) {
     int pid = (int)(uintptr_t)priv;
     if (!buf || size == 0) return 0;
@@ -724,47 +768,36 @@ static ssize_t procfs_show_meminfo(char *buf, size_t size, void *priv) {
 	uint64_t heap_kb = heap_used_bytes() / 1024u;
 	uint64_t cached_kb = (uint64_t)pagecache_cached_pages() * 4u;
 	uint64_t free64;
-#if defined(AXON_EXPERIMENTAL_DIRECT_MAP) && AXON_EXPERIMENTAL_DIRECT_MAP
-	uint64_t high_free_kb = 0;
-#endif
+	uint64_t available64;
 	/* Firmware-reported RAM is not necessarily managed: MMIO holes, boot
 	 * reservations and address-space limits can exclude substantial ranges.
 	 * Report actual allocator capacity/free space instead of inventing free
 	 * memory from installed RAM minus a capped heap estimate. */
 	if (pmm_ready()) {
 		total64 = (uint64_t)pmm_total_pages() * 4u + heap_total_bytes() / 1024u;
-		free64 = (uint64_t)pmm_free_pages() * 4u + heap_free_bytes() / 1024u;
+		available64 = (uint64_t)pmm_free_pages() * 4u;
+		free64 = available64 + heap_free_bytes() / 1024u;
 #if defined(AXON_EXPERIMENTAL_DIRECT_MAP) && AXON_EXPERIMENTAL_DIRECT_MAP
-		/* High RAM is currently usable for RAMFS only. Include it in total
-		 * and free, but not MemAvailable for ordinary process allocation. */
-		high_free_kb = (uint64_t)ramfs_high_page_free_pages() * 4u;
+		uint64_t high_free_kb = (uint64_t)ramfs_high_page_free_pages() * 4u;
 		total64 += (uint64_t)ramfs_high_page_total_pages() * 4u;
 		free64 += high_free_kb;
+#endif
+#if defined(AXON_EXPERIMENTAL_HIGH_USER_FRAMES) && AXON_EXPERIMENTAL_HIGH_USER_FRAMES
+		if (smp_single_cpu_execution()) {
+			available64 += high_free_kb;
+			uint64_t slot_kb = (uint64_t)frame_free_slots() * 4u;
+			if (available64 > slot_kb)
+				available64 = slot_kb;
+		}
 #endif
 	} else {
 		if (heap_total_bytes())
 			total64 = heap_total_bytes() / 1024u;
 		free64 = heap_free_bytes() / 1024u;
+		available64 = free64;
 	}
 	if (free64 > total64) free64 = total64;
-	uint64_t available64 = free64;
-#if defined(AXON_EXPERIMENTAL_DIRECT_MAP) && AXON_EXPERIMENTAL_DIRECT_MAP
-	if (pmm_ready() && available64 >= high_free_kb)
-		available64 -= high_free_kb;
-#endif
-#if defined(AXON_EXPERIMENTAL_HIGH_USER_FRAMES) && AXON_EXPERIMENTAL_HIGH_USER_FRAMES
-	/* In the lab mode only, upper pages are also usable by user faults on a
-	 * single CPU. Clamp by actual free frame metadata; the kernel heap cannot
-	 * currently be converted to PMM frames and is not counted as available. */
-	if (pmm_ready() && smp_single_cpu_execution()) {
-		uint64_t user_pages = (uint64_t)pmm_free_pages() +
-		                      (uint64_t)ramfs_high_page_free_pages();
-		uint64_t slots = (uint64_t)frame_free_slots();
-		if (user_pages > slots)
-			user_pages = slots;
-		available64 = user_pages * 4u;
-	}
-#endif
+	if (available64 > free64) available64 = free64;
 	int written = snprintf(buf, size,
 		"MemTotal:       %llu kB\n"
 		"MemFree:        %llu kB\n"
@@ -1241,7 +1274,7 @@ static ssize_t procfs_sysctl_show(int file_id, char *buf, size_t size) {
 		len = (size_t)snprintf(tmp, sizeof(tmp), "%s-%s\n", OS_VERSION, OS_NAME);
 		break;
 	case SYSCTL_VERSION:
-		len = (size_t)snprintf(tmp, sizeof(tmp), "#1 SMP %s %s\n", OS_NAME, OS_PREFIX);
+		len = (size_t)snprintf(tmp, sizeof(tmp), "%s\n", OS_BUILD_VERSION);
 		break;
 	case SYSCTL_PID_MAX:
 		len = (size_t)snprintf(tmp, sizeof(tmp), "%d\n", PROC_PID_MAX);
@@ -2053,6 +2086,16 @@ static int procfs_open(const char *path, struct fs_file **out_file) {
 					h->kind = 3; h->pid = pid; h->file_id = 2; f->type = FS_TYPE_REG;
 				} else if (strncmp(rest, "statm", 5) == 0 && rest[5] == '\0') {
 					h->kind = 3; h->pid = pid; h->file_id = 3; f->type = FS_TYPE_REG;
+				} else if (strcmp(rest, "maps") == 0) {
+					if (procfs_self_maps(h, pid) != 0) {
+						kfree(h->cache); kfree(h); kfree(pp); kfree(f);
+						return -1;
+					}
+					h->kind = 3; h->pid = pid; h->file_id = 7;
+					f->type = FS_TYPE_REG; f->size = h->cache_len;
+					f->driver_private = h;
+					*out_file = f;
+					return 0;
 				} else if (strncmp(rest, "environ", 7) == 0 && rest[7] == '\0') {
 					h->kind = 3; h->pid = pid; h->file_id = 4; f->type = FS_TYPE_REG;
 				} else if (strncmp(rest, "cgroup", 6) == 0 && rest[6] == '\0') {
@@ -2152,11 +2195,11 @@ static ssize_t procfs_read(struct fs_file *file, void *buf, size_t size, size_t 
 
     if (h->kind == 2) {
         /* /proc/<pid> directory entries */
-		const char *names[12] = { "task", "cmdline", "stat", "status", "statm", "environ", "mounts", "mountinfo", "exe", "cgroup", "oom_score_adj", "ns" };
-		const uint8_t types[12] = { EXT2_FT_DIR, EXT2_FT_REG_FILE, EXT2_FT_REG_FILE,
+		const char *names[] = { "task", "cmdline", "stat", "status", "statm", "environ", "mounts", "mountinfo", "exe", "cgroup", "oom_score_adj", "ns", "maps" };
+		const uint8_t types[] = { EXT2_FT_DIR, EXT2_FT_REG_FILE, EXT2_FT_REG_FILE,
 								   EXT2_FT_REG_FILE, EXT2_FT_REG_FILE, EXT2_FT_REG_FILE,
 								   EXT2_FT_REG_FILE, EXT2_FT_REG_FILE, EXT2_FT_SYMLINK, EXT2_FT_REG_FILE,
-								   EXT2_FT_REG_FILE, EXT2_FT_DIR };
+								   EXT2_FT_REG_FILE, EXT2_FT_DIR, EXT2_FT_REG_FILE };
         size_t pos = 0;
         size_t written = 0;
         uint8_t *out = (uint8_t*)buf;
@@ -2196,7 +2239,7 @@ static ssize_t procfs_read(struct fs_file *file, void *buf, size_t size, size_t 
                 pos += rec_len;
             }
         }
-		for (int idx = 0; idx < 12; idx++) {
+		for (size_t idx = 0; idx < sizeof(names) / sizeof(names[0]); idx++) {
             size_t namelen = strlen(names[idx]);
             size_t rec_len = 8 + namelen;
             rec_len = (rec_len + 3) & ~3u;

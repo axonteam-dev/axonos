@@ -288,9 +288,16 @@ int user_map_mark_identity_2m(uint64_t va_begin, uint64_t va_end) {
             continue;
         }
         uint64_t *l1 = (uint64_t *)(uintptr_t)(l2e & PG_ADDR_MASK);
+        /* Once a huge mapping has been split, individual PTEs may have
+         * unrelated protections. Only repair pages actually requested by the
+         * caller; touching the rest of the 2 MiB slab can make RX pages
+         * writable or clear NX on neighbouring mappings. */
+        uint64_t first = va;
+        uint64_t requested_first = va_begin & ~(uint64_t)(PAGE_SIZE_4K - 1);
+        if (first < requested_first) first = requested_first;
         uint64_t chunk_end = va + PAGE_SIZE_2M;
-        if (chunk_end > end) chunk_end = end;
-        for (uint64_t p = va; p < chunk_end; p += PAGE_SIZE_4K) {
+        if (chunk_end > va_end) chunk_end = va_end;
+        for (uint64_t p = first; p < chunk_end; p += PAGE_SIZE_4K) {
             uint64_t idx = (p >> 12) & 0x1FF;
             if (l1[idx] & PG_PRESENT) {
                 l1[idx] |= PG_US;

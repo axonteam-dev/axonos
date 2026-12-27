@@ -30,6 +30,10 @@ fixture = r'''
 #define RAMFS_DATA_CHUNK_SIZE 4096u
 #define RAMFS_CHUNKIFY_THRESHOLD (1u * 1024u * 1024u)
 typedef struct { int unused; } lock_t;
+static lock_t ramfs_storage_lock;
+static uint64_t ramfs_used_pages, ramfs_limit_pages;
+static void acquire_irqsave(lock_t *l, unsigned long *f) { (void)l; *f = 0; }
+static void release_irqrestore(lock_t *l, unsigned long f) { (void)l; (void)f; }
 struct ramfs_data_chunk { size_t index; char *data; int from_pmm; struct ramfs_data_chunk *next; };
 struct ramfs_node {
     int is_dir, chunked, data_borrowed;
@@ -81,6 +85,9 @@ static unsigned long long heap_total_bytes(void) { return 0; }
 #define kprintf(...) ((void)fprintf(stderr, __VA_ARGS__))
 '''
 helpers = "\n".join(function(name) for name in (
+    "int ramfs_live_storage_blocks(",
+    "static int ramfs_charge_page(",
+    "static void ramfs_uncharge_page(",
     "static int ramfs_chunk_alloc_data(",
     "static void ramfs_chunk_list_free(",
     "static struct ramfs_data_chunk *ramfs_chunk_find(",
@@ -175,9 +182,26 @@ int main(void) {
     assert(ramfs_ftruncate(&borrowed_file, 0) == 0);
     assert(page_allocs == page_frees);
     free(borrowed_data);
+
+    ramfs_limit_pages = 2;
+    struct ramfs_node live = {0};
+    handle.node = &live;
+    uint64_t limit, available;
+    assert(ramfs_live_storage_blocks(&limit, &available) && limit == 2 && available == 2);
+    assert(ramfs_ftruncate(&file, 1 << 20) == 0);
+    assert(ramfs_live_storage_blocks(&limit, &available) && available == 2);
+    assert(ramfs_write(&file, input, 3 * 4096, 0) == 2 * 4096);
+    assert(ramfs_live_storage_blocks(&limit, &available) && available == 0);
+    assert(ramfs_write(&file, input, 1, 8192) == -ENOSPC);
+    assert(ramfs_write(&file, input, 1, 0) == 1);
+    assert(ramfs_ftruncate(&file, 4096) == 0);
+    assert(ramfs_live_storage_blocks(&limit, &available) && available == 1);
+    assert(ramfs_write(&file, input, 1, 8192) == 1);
+    assert(ramfs_ftruncate(&file, 0) == 0);
+    assert(ramfs_live_storage_blocks(&limit, &available) && available == 2);
     free(input);
     free(output);
-    puts("PASS: fragmented heap falls back to chunked RAMFS without data loss");
+    puts("PASS: fragmented RAMFS writes, sparse quota, ENOSPC and truncation");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="axon-ramfs-fragment-") as tmp:

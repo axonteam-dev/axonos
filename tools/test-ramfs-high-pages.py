@@ -49,6 +49,8 @@ static void *pmm_alloc_page(void) { return malloc(4096); }
 static void pmm_free_page(void *p) { free(p); pmm_freed++; }
 static void *kmalloc(size_t n) { return malloc(n); }
 static void kfree(void *p) { free(p); }
+static int ramfs_charge_page(void) { return 0; }
+static void ramfs_uncharge_page(void) {}
 ''' + function("static int ramfs_chunk_alloc_data(") + "\n" + \
     function("static void ramfs_chunk_list_free(") + r'''
 int main(void) {

@@ -66,19 +66,19 @@ sudo apt-get install build-essential nasm lz4 python3 libncurses-dev pkg-config 
 ./compile
 ```
 
-The default output is `build/axonos.iso`. The tracked `iso/boot/initfs.sfs` is
-used without downloading a root filesystem. If it is missing, `make archive`
-uses a local initfs image and otherwise fails with an explicit error. There is
-no automatic download of unverified archives. Converting a CPIO image currently
-requires Docker or Podman (see `tools/mkinitfs-squashfs.sh`).
+`make iso` builds the kernel and packages the existing `iso/boot/initfs.sfs`
+unchanged into `build/axonos.iso`. It does not download packages or rebuild the
+archive. If the archive is missing, it fails; `make archive` can restore a local
+initfs image if available.
 
-After the first successful ISO build, the prepared `build/axonos.sfs` is reused
-when the staged Debian root, source initfs, preparation scripts, and included
-kernel module are unchanged. Rebuilding only the kernel therefore repacks the
-ISO without recompressing the root filesystem. The first build after upgrading
-to this cache still creates the archive once. To deliberately regenerate it,
-run `REBUILD_INITFS=1 make iso`. The cache is verified before use; changing
-`GLIBC_ROOTFS` or its contents also triggers a rebuild.
+`make initrd` rebuilds `iso/boot/initfs.sfs` separately. On its first run it
+extracts the current archive to `build/initrd-root`; subsequent runs pack that
+directory, including your edits. Specify `INITRD_ROOT=/path/to/rootfs` to use
+another staging directory. This uses `unshare`, `unsquashfs` and `mksquashfs`
+and requires user namespaces and subordinate UID/GID mappings. `make clean`
+removes the default staging directory: back up edits first. After rebuilding
+the archive, run `make iso` to package it. Neither operation guarantees a
+functional guest boot.
 
 To update an installed system's kernel without reinstalling, rebuild the live ISO,
 boot it, and run `axon-update-kernel /dev/sda1` as root for a BIOS install or

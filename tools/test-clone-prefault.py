@@ -12,6 +12,7 @@ helper = source[start:end]
 fixture = r'''
 #include <assert.h>
 #include <stdint.h>
+#include "user_layout.h"
 #include <stdio.h>
 #define MMIO_IDENTITY_LIMIT 0x100000000ULL
 #define PAGE_SIZE_2M 0x200000ULL
@@ -21,6 +22,12 @@ fixture = r'''
 typedef struct { void *pml4; } mm_t;
 static mm_t kernel, user;
 static int mapped, lazy_result, fault_result, blank_calls;
+static int user_vma_sparse_prot(mm_t *mm, uintptr_t va) {
+    (void)mm; (void)va; return 3;
+}
+static int mm_sparse_fault(mm_t *mm, uint64_t va, int prot, uint64_t error) {
+    (void)mm; (void)va; (void)prot; (void)error; return fault_result;
+}
 static int mm_user_leaf_pa(mm_t *mm, uint64_t va, int write, uint64_t *pa) {
     (void)mm; (void)va; (void)write; *pa = 0xdead000;
     return mapped ? 0 : -1;
@@ -61,5 +68,6 @@ with tempfile.TemporaryDirectory(prefix="axon-clone-prefault-") as tmp:
     c, binary = Path(tmp) / "test.c", Path(tmp) / "test"
     c.write_text(fixture)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-iquote", str(Path(__file__).resolve().parents[1] / "inc"),
                     str(c), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

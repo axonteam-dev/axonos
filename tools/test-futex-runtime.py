@@ -9,6 +9,7 @@ body="\n".join(line for line in source.splitlines() if not line.startswith("#inc
 program=r'''
 #include <assert.h>
 #include <stdint.h>
+#include "user_layout.h"
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -150,5 +151,6 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="axon-futex-") as tmp:
     c=Path(tmp)/"test.c";binary=Path(tmp)/"test";c.write_text(program)
     subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror",
+                    "-iquote", str(Path(__file__).resolve().parents[1] / "inc"),
                     "-fsanitize=address,undefined",str(c),"-o",str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

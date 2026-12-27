@@ -785,7 +785,7 @@ int user_vma_mmap_range_overlaps(thread_t *runner, uintptr_t addr, size_t len) {
     return rc;
 }
 
-/* Lowest exclusive end of any runner VMA intersecting [addr, addr+len), or 0. */
+/* Greatest exclusive end of any runner VMA intersecting [addr, addr+len), or 0. */
 static uintptr_t user_vma_overlap_end_nolock(thread_t *runner, uintptr_t addr, uint64_t len) {
     uint64_t a0 = (uint64_t)addr;
     uint64_t a1 = a0 + len;
@@ -793,13 +793,12 @@ static uintptr_t user_vma_overlap_end_nolock(thread_t *runner, uintptr_t addr, u
     if (a1 < a0) return (uintptr_t)-1;
     for (int i = 0; i < USER_VMA_MAX; i++) {
         if (!g_user_vmas[i].used) continue;
-        if (!user_vma_tid_matches_runner_mm_nolock(runner, (uint64_t)g_user_vmas[i].tid))
-            continue;
         uint64_t b0 = (uint64_t)g_user_vmas[i].addr;
         uint64_t b1 = b0 + (uint64_t)g_user_vmas[i].len;
         if (b1 < b0) continue;
         if (a1 <= b0 || a0 >= b1) continue;
-        if ((uintptr_t)b1 > end) end = (uintptr_t)b1;
+        if (b1 > end && user_vma_tid_matches_runner_mm_nolock(runner, g_user_vmas[i].tid))
+            end = (uintptr_t)b1;
     }
     user_vma_t *mm_vmas = runner ? user_vma_mm_storage(runner->mm, 0) : NULL;
     for (int i = 0; mm_vmas && i < USER_VMA_MM_MAX; i++) {
@@ -867,13 +866,11 @@ static uintptr_t user_vma_overlap_start_nolock(thread_t *runner, uintptr_t addr,
     if (a1 < a0) return (uintptr_t)-1;
     for (int i = 0; i < USER_VMA_MAX; i++) {
         if (!g_user_vmas[i].used) continue;
-        if (!user_vma_tid_matches_runner_mm_nolock(runner, (uint64_t)g_user_vmas[i].tid))
-            continue;
         uint64_t b0 = (uint64_t)g_user_vmas[i].addr;
         uint64_t b1 = b0 + (uint64_t)g_user_vmas[i].len;
         if (b1 < b0) continue;
         if (a1 <= b0 || a0 >= b1) continue;
-        if (!hit || (uintptr_t)b0 < start) {
+        if ((!hit || b0 < start) && user_vma_tid_matches_runner_mm_nolock(runner, g_user_vmas[i].tid)) {
             start = (uintptr_t)b0;
             hit = 1;
         }
@@ -1657,7 +1654,31 @@ int user_vma_fault_lazy_anon(uint64_t cr2) {
     return 1;
 }
 
+int user_vma_sparse_prot(mm_t *mm, uintptr_t va) {
+    unsigned long flags;
+    int prot = 0;
+    acquire_irqsave(&g_user_vma_lock, &flags);
+    user_vma_t *vmas = user_vma_mm_storage(mm, 0);
+    for (int i = 0; vmas && i < USER_VMA_MM_MAX; i++) {
+        user_vma_t *v = &vmas[i];
+        if (v->used && v->kind == USER_VMA_KIND_SPARSE_ANON &&
+            va >= v->addr && va - v->addr < v->len) {
+            prot = v->prot;
+            break;
+        }
+    }
+    release_irqrestore(&g_user_vma_lock, flags);
+    return prot;
+}
+
 int user_vma_fault_nonpresent(uint64_t cr2, uint64_t err) {
+    if (user_sparse_range(cr2, 1)) {
+        thread_t *t = thread_get_current_user();
+        if (!t || !t->mm)
+            return 0;
+        int prot = user_vma_sparse_prot(t->mm, cr2);
+        return mm_sparse_fault(t->mm, cr2, prot, err);
+    }
     /*
      * Linux: only !present faults are demand-fill. A present write-protect
      * fault (err bit0=1, bit1=1) is do_wp_page / Soft_COW. Claiming those

@@ -22,6 +22,7 @@ fixture = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include "unix_socket_limits.h"
 typedef struct { int lock; } spinlock_t;
 typedef struct { uint64_t pid; } process_t;
 typedef struct { process_t *process; uint64_t tid; uint32_t euid, egid; } thread_t;
@@ -181,7 +182,8 @@ with tempfile.TemporaryDirectory(prefix="axon-unix-dgram-", dir="/tmp/opencode")
     binary = Path(tmp) / "test"
     path.write_text(fixture)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=address,undefined", str(path), "-o", str(binary)], check=True)
+                    "-fsanitize=address,undefined", "-iquote", str(Path(__file__).resolve().parents[1] / "inc"),
+                    str(path), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 
 # Keep the syscall paths wired to the message queue and preserve the listener's

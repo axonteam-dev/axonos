@@ -8,6 +8,8 @@
 int ramfs_register(void);
 int ramfs_unregister(void);
 struct fs_driver *ramfs_get_driver(void);
+void ramfs_limit_live_storage(void);
+int ramfs_live_storage_blocks(uint64_t *total, uint64_t *free_blocks);
 int ramfs_mkdir(const char *path);
 int ramfs_remove(const char *path);
 /* create a symbolic link at 'path' pointing to 'target' */

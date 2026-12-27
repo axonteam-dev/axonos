@@ -84,6 +84,11 @@ static struct fs_driver *ov_upper(void)
     return ramfs_get_driver();
 }
 
+int overlayfs_has_builtin_upper(void)
+{
+    return g_ov_upperdir[0] == '\0';
+}
+
 static int ov_upper_open(const char *path, struct fs_file **out)
 {
     struct fs_driver *u = ov_upper();
@@ -317,6 +322,7 @@ static int ov_copy_up(const char *path)
     struct stat st;
     uint8_t *buf = NULL;
     size_t sz, off = 0;
+    int error = -1;
     const size_t CHUNK = 64 * 1024;
 
     if (!path)
@@ -373,9 +379,12 @@ static int ov_copy_up(const char *path)
             if (nr <= 0)
                 goto copy_fail;
             nw = ov_upper()->ops->write(upper, buf, (size_t)nr, off);
-            if (nw != nr)
+            if (nw <= 0) {
+                if (nw < 0)
+                    error = (int)nw;
                 goto copy_fail;
-            off += (size_t)nr;
+            }
+            off += (size_t)nw;
         }
         kfree(buf);
         buf = NULL;
@@ -390,7 +399,7 @@ copy_fail:
     ov_release_inner(lower);
     ov_release_inner(upper);
     (void)ramfs_remove(path);
-    return -1;
+    return error;
 }
 
 static int ov_name_in_blob(const uint8_t *blob, size_t len, const char *name)
@@ -807,8 +816,9 @@ static int overlay_promote_for_write(struct fs_file *file)
         return 0;
     if (fh->layer != OV_LAYER_LOWER)
         return -1;
-    if (ov_copy_up(file->path) != 0)
-        return -1;
+    int rc = ov_copy_up(file->path);
+    if (rc)
+        return rc;
     if (ov_upper_open(file->path, &neu) != 0)
         return -1;
     ov_release_inner(fh->inner);
@@ -829,14 +839,15 @@ static ssize_t overlay_write(struct fs_file *file, const void *buf, size_t size,
     fh = (struct overlay_file_handle *)file->driver_private;
     if (fh->layer == OV_LAYER_MERGED_DIR)
         return -1;
-    if (overlay_promote_for_write(file) != 0) {
+    int rc = overlay_promote_for_write(file);
+    if (rc) {
         static int promote_warn = 8;
         if (promote_warn > 0) {
             promote_warn--;
             kprintf("overlay: write promote failed path=%s\n",
                     file->path ? file->path : "?");
         }
-        return -1;
+        return rc;
     }
     fh = (struct overlay_file_handle *)file->driver_private;
     nw = ov_upper()->ops->write(fh->inner, buf, size, offset);

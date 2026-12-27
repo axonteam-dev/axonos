@@ -84,7 +84,9 @@ if [[ -n "${GLIBC_ROOTFS:-}" ]]; then
         exit 1
     }
     use_https_debian_sources "$ROOTFS"
-    if [[ "${REBUILD_INITFS:-0}" != 1 && -f "$SFS_OUT" && -f "$CACHE_MANIFEST" ]]; then
+    if [[ "${REBUILD_INITFS:-0}" != 1 && -f "$SFS_OUT" && -f "$CACHE_MANIFEST" &&
+          -s "$ROOTFS/etc/ld.so.cache" && -e "$ROOTFS/etc/.updated" &&
+          ! "$ROOTFS/usr" -nt "$ROOTFS/etc/.updated" ]]; then
         if CACHE_KEY="$(python3 "$ROOT/tools/initfs-cache.py" fingerprint \
             "$ROOTFS" "$SOURCE_SFS" "$KERNEL_BUILD")" &&
             python3 "$ROOT/tools/initfs-cache.py" check "$CACHE_MANIFEST" "$SFS_OUT" "$CACHE_KEY"; then
@@ -222,12 +224,26 @@ if ! unshare -Ur chroot "$ROOTFS" /usr/bin/dpkg-statoverride --list \
 fi
 APT=(unshare -Ur chroot "$ROOTFS" /usr/bin/apt-get
      -o APT::Sandbox::User=root -o APT::Sandbox::Seccomp=false)
-DEBIAN_FRONTEND=noninteractive LC_ALL=C "${APT[@]}" update
-DEBIAN_FRONTEND=noninteractive LC_ALL=C "${APT[@]}" -y --no-install-recommends install \
+# The slim OCI image may not contain ca-certificates yet. Bootstrap HTTPS
+# with the host's trust bundle in this temporary staging root; do not disable
+# verification or carry the host's trust configuration into the final image.
+HOST_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+[[ -s "$HOST_CA_BUNDLE" ]] || {
+    echo "build-glibc-iso: host CA bundle missing: $HOST_CA_BUNDLE" >&2
+    exit 1
+}
+BOOTSTRAP_CA="$(mktemp "$ROOTFS/tmp/axon-bootstrap-ca.XXXXXX")"
+cp -L "$HOST_CA_BUNDLE" "$BOOTSTRAP_CA"
+chmod 644 "$BOOTSTRAP_CA"
+BOOTSTRAP_APT=("${APT[@]}" -o "Acquire::https::CaInfo=/tmp/${BOOTSTRAP_CA##*/}")
+DEBIAN_FRONTEND=noninteractive LC_ALL=C "${BOOTSTRAP_APT[@]}" \
+    -o APT::Update::Error-Mode=any update
+DEBIAN_FRONTEND=noninteractive LC_ALL=C "${BOOTSTRAP_APT[@]}" -y --no-install-recommends install \
     ca-certificates systemd systemd-sysv systemd-resolved udev e2fsprogs locales \
     console-setup-linux dbus net-tools util-linux dialog perl \
     libterm-readline-perl-perl grub-common grub-pc grub-efi-amd64-bin \
     fdisk dosfstools mtools wget
+rm -f "$BOOTSTRAP_CA"
 DEBIAN_FRONTEND=noninteractive LC_ALL=C "${APT[@]}" check
 rm -f "$ROOTFS/usr/sbin/policy-rc.d"
 "${APT[@]}" clean
@@ -806,6 +822,19 @@ rm -rf "$ROOTFS/opt/axonos-x11" "$ROOTFS/opt/axonos-xterm-xinit.tar.gz" \
 if grep -qx 'AUTOFS_FS=m' "$KERNEL_BUILD/include/config/auto.conf"; then
     python3 "$ROOT/tools/autofs-test/install-module.py" "$ROOTFS" \
         "$KERNEL_BUILD/modules/autofs4.ko"
+fi
+# Generate a usable linker cache before packaging, rather than asking the live
+# guest to rebuild it on its first boot.  systemd's ConditionNeedsUpdate=/etc
+# compares /etc/.updated with /usr; record the staged /usr timestamp only
+# after ldconfig succeeds. Later updates to /usr will still trigger the service.
+if [[ ! -s "$ROOTFS/etc/ld.so.cache" || ! -e "$ROOTFS/etc/.updated" ||
+      "$ROOTFS/usr" -nt "$ROOTFS/etc/.updated" ]]; then
+    unshare -Ur chroot "$ROOTFS" /sbin/ldconfig -X
+    [[ -s "$ROOTFS/etc/ld.so.cache" ]] || {
+        echo "build-glibc-iso: ldconfig did not produce a cache" >&2
+        exit 1
+    }
+    touch -r "$ROOTFS/usr" "$ROOTFS/etc/.updated"
 fi
 # No host DNS settings are copied into the image. resolved creates this target
 # after boot and refreshes it whenever networkd publishes DHCP changes.

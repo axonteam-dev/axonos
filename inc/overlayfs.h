@@ -20,6 +20,7 @@ int overlayfs_mount_root(void);
 int overlayfs_set_upperdir(const char *path);
 
 struct fs_driver *overlayfs_get_driver(void);
+int overlayfs_has_builtin_upper(void);
 int overlayfs_fill_stat(struct fs_file *file, struct stat *st);
 int overlayfs_ftruncate(struct fs_file *file, off_t length);
 int overlayfs_symlink(const char *path, const char *target);

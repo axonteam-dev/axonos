@@ -196,6 +196,8 @@ typedef struct thread {
         uint64_t sched_vruntime;
         /* If >= 0, runnable only on that logical CPU; -1 = any CPU (SMP). */
         int bound_cpu;
+        /* Userspace affinity; zero permits all CPUs enabled for userspace. */
+        uint32_t sched_cpu_mask;
         /* Logical CPU that owns this thread while THREAD_READY (-1 if not ready / running). */
         int sched_target_cpu;
         /* Snapshot of exec environment for /proc/<pid>/environ (NUL-separated KEY=val). */
@@ -306,6 +308,7 @@ void thread_detach_process(process_t *p);
 /* Non-idle threads in READY or RUNNING (scheduler load sample). */
 int thread_runnable_nonidle_count(void);
 int thread_has_ready_on_cpu(int cpu);
+void thread_set_cpu_mask(thread_t *t, uint32_t mask);
 void thread_sleep(uint32_t ms);
 
 // access thread by index (0..thread_get_count()-1)

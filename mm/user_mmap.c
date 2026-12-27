@@ -221,6 +221,42 @@ static int user_mmap_copyin_file(thread_t *t, struct fs_file *f,
     return 0;
 }
 
+static uint64_t user_mmap_sparse(thread_t *t, uintptr_t hint, size_t len,
+                                 int prot, int flags)
+{
+    if (!t || !t->mm || t->mm == mm_kernel() || !smp_single_cpu_execution())
+        return user_mm_ret_err(USER_MM_ENOMEM);
+    if ((prot & ~7) || (flags & ~(MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED |
+                                  MAP_FIXED_NOREPLACE | MAP_NORESERVE)))
+        return user_mm_ret_err(USER_MM_EINVAL);
+    uintptr_t addr = hint;
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        if (addr & 4095)
+            return user_mm_ret_err(USER_MM_EINVAL);
+        if (!user_sparse_range(addr, len))
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        if (user_vma_overlaps_thread_range(t, addr, len)) {
+            if (flags & MAP_FIXED_NOREPLACE)
+                return user_mm_ret_err(USER_MM_EEXIST);
+            if (user_vma_unmap_range(t->tid, addr, len))
+                return user_mm_ret_err(USER_MM_ENOMEM);
+            mm_sparse_update(t->mm, addr, addr + len, -1);
+        }
+    } else {
+        if (hint && len <= USER_SPARSE_END - USER_SPARSE_BASE &&
+            !user_sparse_range(hint, len))
+            hint = USER_SPARSE_BASE +
+                   ((hint >> 12) % ((USER_SPARSE_END - USER_SPARSE_BASE - len) / 4096 + 1)) * 4096;
+        addr = user_vma_find_unmapped(t, USER_SPARSE_BASE, USER_SPARSE_END,
+                                      len, hint, PAGE_SIZE_4K);
+        if (!addr)
+            return user_mm_ret_err(USER_MM_ENOMEM);
+    }
+    if (user_vma_add_mm(t->mm, addr, len, prot, USER_VMA_KIND_SPARSE_ANON))
+        return user_mm_ret_err(USER_MM_ENOMEM);
+    return addr;
+}
+
 uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t a4, uint64_t a5, uint64_t a6) {
     uintptr_t req_addr = (uintptr_t)a1;
@@ -233,6 +269,16 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
     int prot_none = ((prot & 7) == 0);
 
     if (len_u64 == 0) return user_mm_ret_err(USER_MM_EINVAL);
+    if (len_u64 > UINT64_MAX - 4095)
+        return user_mm_ret_err(USER_MM_ENOMEM);
+    thread_t *tcur = thread_get_current_user();
+    if (!tcur) tcur = cur ? cur : thread_current();
+    if ((flags & (MAP_ANONYMOUS | MAP_PRIVATE | MAP_SHARED)) ==
+        (MAP_ANONYMOUS | MAP_PRIVATE) &&
+        (user_sparse_range(req_addr, 1) ||
+         user_mm_len_exceeds_cap(user_mm_align_up(len_u64, 4096))))
+        return user_mmap_sparse(tcur, req_addr, user_mm_align_up(len_u64, 4096),
+                                prot, flags);
     if (user_mm_len_exceeds_cap(len_u64)) {
         kprintf("mmap: ENOMEM raw len 0x%llx >= cap 0x%llx\n",
             (unsigned long long)len_u64, (unsigned long long)USER_MM_SINGLE_MAP_CAP);
@@ -263,8 +309,6 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
          (uint64_t)req_addr + len_u64 > (uint64_t)USER_STACK_TOP))
         return user_mm_ret_err(USER_MM_ENOMEM);
 
-    thread_t *tcur = thread_get_current_user();
-    if (!tcur) tcur = thread_current();
     /*
      * The eager shared-anon transaction below is non-sleeping. Ring-0 is not
      * timer-preempted, so it is serialized against fork on a single executing
@@ -514,6 +558,9 @@ uint64_t user_syscall_mmap(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3,
         }
         } /* bottom-up (or topdown miss) */
         if (addr == 0) {
+            if (large_or_reserve && prot_none &&
+                !(flags & ~(MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE)))
+                return user_mmap_sparse(tcur, req_addr, len, prot, flags);
             kprintf("mmap: ENOMEM no free VA len=0x%llx floor=0x%llx top=0x%llx\n",
                 (unsigned long long)len_u64,
                 (unsigned long long)floor,
@@ -1105,6 +1152,51 @@ uint64_t user_syscall_msync(thread_t *cur, uint64_t a1, uint64_t a2, uint64_t a3
     return 0;
 }
 
+uint64_t user_syscall_madvise(thread_t *cur, uintptr_t addr, uint64_t len, int advice) {
+    enum { MADV_DONTNEED = 4 };
+    if (advice != MADV_DONTNEED)
+        return 0; /* Preserve the existing advisory hints. */
+    if ((addr & 4095) || len > UINT64_MAX - 4095)
+        return user_mm_ret_err(USER_MM_EINVAL);
+    len = user_mm_align_up(len, 4096);
+    if (!len)
+        return 0;
+    uintptr_t end = addr + len;
+    int sparse = user_sparse_range(addr, len);
+    if (end < addr || (!sparse && end > (uintptr_t)MMIO_IDENTITY_LIMIT))
+        return user_mm_ret_err(USER_MM_ENOMEM);
+    /* Until remote TLB invalidation is available, another CPU could keep a
+     * stale writable translation to a physical page returned to the pool. */
+    if (!cur || !cur->mm || cur->mm == mm_kernel() || !smp_single_cpu_execution())
+        return user_mm_ret_err(USER_MM_EINVAL);
+
+    while (addr < end) {
+        uintptr_t start, limit;
+        int kind;
+        struct fs_file *file = NULL;
+        if (user_vma_lookup_after(cur, addr, &start, &limit, &kind, NULL,
+                                  &file, NULL) != 0)
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        int anonymous = !file;
+        if (file)
+            fs_file_free(file);
+        if (start > addr)
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        /* Discard only anonymous mappings that already have a demand-zero
+         * fault path. Leave file and device mappings intact. */
+        if (!anonymous || (kind != USER_VMA_KIND_MMAP_LAZY && kind != USER_VMA_KIND_SPARSE_ANON))
+            return user_mm_ret_err(USER_MM_EINVAL);
+        if (limit > end)
+            limit = end;
+        if (sparse)
+            mm_sparse_update(cur->mm, addr, limit, -1);
+        else if (user_mmap_unmap_pages(cur, addr, limit - addr) != 0)
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        addr = limit;
+    }
+    return 0;
+}
+
 uint64_t user_syscall_munmap(uint64_t a1, uint64_t a2) {
     uintptr_t addr = (uintptr_t)a1;
     size_t len = (size_t)a2;
@@ -1114,13 +1206,20 @@ uint64_t user_syscall_munmap(uint64_t a1, uint64_t a2) {
     len = (size_t)user_mm_align_up((uintptr_t)len, 4096);
     if (addr < 0x200000) return user_mm_ret_err(USER_MM_EINVAL);
     if ((uint64_t)addr + (uint64_t)len < (uint64_t)addr ||
-        (uint64_t)addr + (uint64_t)len > (uint64_t)MMIO_IDENTITY_LIMIT)
+        ((uint64_t)addr + (uint64_t)len > (uint64_t)MMIO_IDENTITY_LIMIT &&
+         !user_sparse_range(addr, len)))
         return user_mm_ret_err(USER_MM_EINVAL);
     if ((addr & 0xFFF) != 0) return user_mm_ret_err(USER_MM_EINVAL);
 
     thread_t *tcur = thread_get_current_user();
     if (!tcur) tcur = thread_current();
     uint64_t tid = (uint64_t)(tcur ? (tcur->tid ? tcur->tid : 1) : 1);
+    if (user_sparse_range(addr, len)) {
+        if (!tcur || user_vma_unmap_range(tid, addr, len))
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        mm_sparse_update(tcur->mm, addr, addr + len, -1);
+        return 0;
+    }
     if (user_vma_can_unmap_range(tid, addr, len) != 0 ||
         user_mmap_unmap_pages(tcur, addr, len) != 0)
         return user_mm_ret_err(USER_MM_ENOMEM);
@@ -1154,15 +1253,29 @@ uint64_t user_syscall_mprotect(uint64_t a1, uint64_t a2, uint64_t a3) {
     size_t len = (size_t)a2;
     int prot = (int)a3;
     if (len == 0) return 0;
+    if (len > UINT64_MAX - 4095) return user_mm_ret_err(USER_MM_ENOMEM);
     len = (size_t)user_mm_align_up((uintptr_t)len, 4096);
     if (addr < 0x200000) return user_mm_ret_err(USER_MM_EINVAL);
-    if (addr + len >= (uintptr_t)MMIO_IDENTITY_LIMIT) return user_mm_ret_err(USER_MM_EINVAL);
+    if (addr + len < addr ||
+        (addr + len >= (uintptr_t)MMIO_IDENTITY_LIMIT && !user_sparse_range(addr, len)))
+        return user_mm_ret_err(USER_MM_EINVAL);
     if ((addr & 0xFFF) != 0) return user_mm_ret_err(USER_MM_EINVAL);
     if ((prot & ~7) != 0) return user_mm_ret_err(USER_MM_EINVAL);
 
     thread_t *tcur = thread_get_current_user();
     if (!tcur) tcur = thread_current();
     uint64_t tid = (uint64_t)(tcur ? (tcur->tid ? tcur->tid : 1) : 1);
+    /* mprotect changes existing mappings; it must not allocate pages or
+     * replace VMAs when any part of the range is unmapped. Validate before
+     * breaking COW, so a failed request cannot modify neighbouring mappings. */
+    if (!user_vma_is_fully_mapped(tid, addr, len))
+        return user_mm_ret_err(USER_MM_ENOMEM);
+    if (user_sparse_range(addr, len)) {
+        if (!tcur || user_vma_set_prot(tid, addr, len, prot))
+            return user_mm_ret_err(USER_MM_ENOMEM);
+        mm_sparse_update(tcur->mm, addr, addr + len, prot);
+        return 0;
+    }
     if ((prot & 2) && tcur && tcur->mm) {
         mm_t *share = tcur->mm_ptemplate ?
             tcur->mm_ptemplate : mm_kernel();
@@ -1171,18 +1284,7 @@ uint64_t user_syscall_mprotect(uint64_t a1, uint64_t a2, uint64_t a3) {
                                          (uint64_t)addr + len) != 0)
             return user_mm_ret_err(USER_MM_ENOMEM);
     }
-    if (!user_vma_is_fully_mapped(tid, addr, len)) {
-        if (user_map_ensure_present_us_2m((uint64_t)addr, (uint64_t)addr + len) != 0)
-            return user_mm_ret_err(USER_MM_EFAULT);
-        if (user_vma_unmap_range(tid, addr, len) != 0) {
-            user_vma_debug_capacity(tcur, "mprotect-unmap");
-            return user_mm_ret_err(USER_MM_ENOSPC);
-        }
-        if (user_vma_add(tid, addr, len, prot & 7, USER_VMA_KIND_MMAP) != 0) {
-            user_vma_debug_capacity(tcur, "mprotect-add");
-            return user_mm_ret_err(USER_MM_ENOSPC);
-        }
-    } else if (user_vma_set_prot(tid, addr, len, prot & 7) != 0) {
+    if (user_vma_set_prot(tid, addr, len, prot & 7) != 0) {
         user_vma_debug_capacity(tcur, "mprotect-split");
         return user_mm_ret_err(USER_MM_ENOSPC);
     }

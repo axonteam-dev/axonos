@@ -430,7 +430,7 @@ static void ud_fault_handler(cpu_registers_t* regs) {
             }
         }
         {
-            extern uint64_t syscall_kernel_rsp0;
+            uint64_t syscall_kernel_rsp0 = syscall_kernel_stack_top();
             if ((uintptr_t)syscall_kernel_rsp0 != 0 && (uintptr_t)syscall_kernel_rsp0 + 8*16 < (uintptr_t)MMIO_IDENTITY_LIMIT) {
                 qemu_debug_printf("syscall_kernel_rsp0=0x%llx\n", (unsigned long long)syscall_kernel_rsp0);
                 uint64_t *stk = (uint64_t*)(uintptr_t)syscall_kernel_rsp0;
@@ -1084,7 +1084,7 @@ static void page_fault_handler(cpu_registers_t* regs) {
 pte_dump_done:
             /* show syscall_kernel_rsp0 if set */
             {
-extern uint64_t syscall_kernel_rsp0;
+                uint64_t syscall_kernel_rsp0 = syscall_kernel_stack_top();
                 if ((uintptr_t)syscall_kernel_rsp0 != 0 && (uintptr_t)syscall_kernel_rsp0 + 8*16 < (uintptr_t)MMIO_IDENTITY_LIMIT) {
                     klogprintf("syscall_kernel_rsp0=0x%llx\n", (unsigned long long)syscall_kernel_rsp0);
                 } else {

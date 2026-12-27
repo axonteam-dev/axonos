@@ -54,9 +54,9 @@ int main(void) {
     assert(strstr(out, "MemAvailable:   4800 kB\n"));
     single_cpu = 0;
     assert(procfs_show_meminfo(out, sizeof(out), NULL) > 0);
-    assert(strstr(out, "MemAvailable:   1408 kB\n"));
+    assert(strstr(out, "MemAvailable:   1024 kB\n"));
 #else
-    assert(strstr(out, "MemAvailable:   1408 kB\n"));
+    assert(strstr(out, "MemAvailable:   1024 kB\n"));
 #endif
     assert(strstr(out, "Cached:        128 kB\n"));
     /* Before PMM initialization, do not claim all firmware RAM is free. */

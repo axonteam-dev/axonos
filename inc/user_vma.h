@@ -17,6 +17,7 @@ enum {
     USER_VMA_KIND_ELF_LOAD = 4,
     /* Eager, frame-owned anonymous MAP_SHARED; never identity faulted. */
     USER_VMA_KIND_SHM_ANON = 5,
+    USER_VMA_KIND_SPARSE_ANON = 6,
 };
 
 struct fs_file;
@@ -123,4 +124,5 @@ uintptr_t user_vma_find_unmapped_topdown(thread_t *runner, uintptr_t floor,
                                          uintptr_t align);
 
 int user_vma_fault_lazy_anon(uint64_t cr2);
+int user_vma_sparse_prot(mm_t *mm, uintptr_t va);
 int user_vma_fault_nonpresent(uint64_t cr2, uint64_t err);

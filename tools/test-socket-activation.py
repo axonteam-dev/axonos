@@ -21,6 +21,7 @@ fixture = r'''
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include "unix_socket_limits.h"
 typedef struct { uint64_t tid; } thread_t;
 typedef struct {
     int type_base, sock_domain, protocol, dns_tcp_udp_bridge;
@@ -71,6 +72,7 @@ int main(void) {
     socket_state.type_base = SOCK_STREAM;
     socket_state.unix_listening = 1;
     assert(option(SO_TYPE) == SOCK_STREAM);
+    assert(option(SO_SNDBUF) == UNIX_STREAM_QUEUE_BYTES);
     assert(option(SO_DOMAIN) == AF_UNIX);
     assert(option(SO_PROTOCOL) == 0);
     assert(option(SO_ACCEPTCONN) == 1); /* journald stdout activation fd */
@@ -88,6 +90,7 @@ int main(void) {
     assert(option(SO_ACCEPTCONN) == 0);
     socket_state.type_base = SOCK_DGRAM;
     assert(option(SO_TYPE) == SOCK_DGRAM);
+    assert(option(SO_SNDBUF) == UNIX_PACKET_QUEUE_BYTES);
     assert(option(SO_ACCEPTCONN) == 0); /* journal and notify datagrams */
     socket_state.sock_domain = AF_INET;
     socket_state.type_base = SOCK_STREAM;
@@ -106,5 +109,6 @@ with tempfile.TemporaryDirectory(prefix="axon-socket-activation-",
     binary = Path(tmp) / "test"
     path.write_text(fixture)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    "-fsanitize=undefined", str(path), "-o", str(binary)], check=True)
+                    "-fsanitize=undefined", "-iquote", str(Path(__file__).resolve().parents[1] / "inc"),
+                    str(path), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

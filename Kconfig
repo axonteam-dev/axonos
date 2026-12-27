@@ -6,11 +6,11 @@ config KERNEL_LOG_TIME
 	bool "Timestamps in kernel log"
 
 config AXON_EXPERIMENTAL_SMP
-	bool "Experimental symmetric multiprocessing (SMP)"
+	bool "Experimental Multitasking"
 	default n
 	help
 	  Enable application processors for development only. Remote TLB
-	  invalidation, page-table synchronization, and other SMP safety
+	  invalidation, page-table synchronization, and other multi-CPU safety
 	  requirements are incomplete; data corruption is possible.
 
 config AXON_PRODUCTION

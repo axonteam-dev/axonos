@@ -510,7 +510,7 @@ static int mm_map_user_page_locked(mm_t *mm, uint64_t va, uint64_t pa,
 
 	if (!mm || !mm->pml4 || mm == &g_kernel_mm)
 		return -1;
-	if (va >= (uint64_t)MMIO_IDENTITY_LIMIT)
+	if (va >= (uint64_t)MMIO_IDENTITY_LIMIT && !user_sparse_range(va, 1))
 		return -2;
 	/* Device maps may use a 64-bit BAR; they are never PG_SOFT_OWNED.
 	 * A high owned leaf must be a live frame with a kernel mapping. */
@@ -782,7 +782,7 @@ int mm_clear_range_private(mm_t *mm, uint64_t *share_l4, uint64_t va_begin, uint
 /* Locate a 4K PTE even when its leaf is non-present. Upper levels must still
  * be present tables; huge mappings and genuinely absent paths have no PTE. */
 static uint64_t *mm_leaf_pte_direct(uint64_t *l4, uint64_t va) {
-    if (!l4 || va >= (uint64_t)MMIO_IDENTITY_LIMIT)
+    if (!l4 || (va >= (uint64_t)MMIO_IDENTITY_LIMIT && !user_sparse_range(va, 1)))
         return NULL;
     uint64_t e4 = l4[(va >> 39) & 0x1FF];
     if (!(e4 & PG_PRESENT) || (e4 & PG_PS_2M) || !pt_page_pa_ok(e4))
@@ -797,6 +797,91 @@ static uint64_t *mm_leaf_pte_direct(uint64_t *l4, uint64_t va) {
         return NULL;
     uint64_t *l1 = (uint64_t *)(uintptr_t)(e2 & PG_ADDR_MASK);
     return &l1[(va >> 12) & 0x1FF];
+}
+
+static uint64_t sparse_leaf_flags(int prot)
+{
+    return PG_SOFT_OWNED | (prot ? PG_PRESENT | PG_US : 0) |
+           ((prot & 2) ? PG_RW : 0) | ((prot & 4) ? 0 : PG_NX);
+}
+
+int mm_sparse_fault(mm_t *mm, uint64_t va, int prot, uint64_t error)
+{
+    va &= ~(PAGE_SIZE_4K - 1ULL);
+    if (!mm || mm == mm_kernel() || !user_sparse_range(va, PAGE_SIZE_4K) ||
+        !prot || ((error & 2) && !(prot & 2)) || ((error & 16) && !(prot & 4)))
+        return 0;
+    mm_dm_ctx_t dm = mm_enter_direct_map();
+    uint64_t *slot = mm_leaf_pte_direct(mm->pml4, va);
+    uint64_t old = slot ? *slot : 0;
+    int handled = 0;
+    int cow = (error & 3) == 3 && (old & PG_SOFT_COW) && (old & PG_PRESENT);
+    if (cow || (!(error & 1) && !old)) {
+        void *page = mm_user_frame_alloc(!cow);
+        if (page) {
+            void *source = cow ? frame_kva(old & PG_ADDR_MASK) : NULL;
+            if (source)
+                memcpy(page, source, PAGE_SIZE_4K);
+            if ((!cow || source) && mm_map_user_page_locked(mm, va, mm_user_frame_pa(page),
+                                        sparse_leaf_flags(prot)) == 0)
+                handled = 1;
+            else
+                mm_user_frame_put(page);
+        }
+    }
+    mm_leave_direct_map(dm);
+    return handled;
+}
+
+/* Sparse tables in this slot are private to the mm. Only leaf frame refs
+ * are inherited; skip absent L1 tables in whole 2 MiB steps. */
+static int sparse_walk(uint64_t *root, uint64_t start, uint64_t end,
+                       mm_t *child, int prot)
+{
+    if (!(root[USER_SPARSE_BASE >> 39] & PG_PRESENT))
+        return 0;
+    for (uint64_t va = start; va < end;) {
+        uint64_t *slot = mm_leaf_pte_direct(root, va);
+        uint64_t next = (va | (PAGE_SIZE_2M - 1ULL)) + 1;
+        if (!slot) {
+            va = next;
+            continue;
+        }
+        for (; va < end && va < next; va += PAGE_SIZE_4K, slot++) {
+            uint64_t leaf = *slot;
+            if (!(leaf & PG_SOFT_OWNED))
+                continue;
+            uint64_t pa = leaf & PG_ADDR_MASK;
+            if (child) {
+                if (frame_retain(pa) != 0)
+                    return -1;
+                leaf = (leaf | PG_SOFT_COW) & ~PG_RW;
+                if (mm_map_user_page_locked(child, va, pa, leaf & ~PG_ADDR_MASK)) {
+                    frame_release(pa);
+                    return -1;
+                }
+                *mm_leaf_pte_direct(child->pml4, va) = leaf;
+                *slot = leaf;
+            } else if (prot < 0) {
+                *slot = 0;
+                frame_release(pa);
+            } else {
+                *slot = pa | sparse_leaf_flags(prot);
+                if (leaf & PG_SOFT_COW)
+                    *slot = (*slot | PG_SOFT_COW) & ~PG_RW;
+            }
+        }
+    }
+    return 0;
+}
+
+void mm_sparse_update(mm_t *mm, uint64_t start, uint64_t end, int prot)
+{
+    if (!mm || mm == mm_kernel() || end <= start || !user_sparse_range(start, end - start))
+        return;
+    mm_dm_ctx_t dm = mm_enter_direct_map();
+    (void)sparse_walk(mm->pml4, start, end, NULL, prot);
+    mm_leave_direct_map(dm);
 }
 
 /*
@@ -823,7 +908,8 @@ int mm_unmap_user_range(mm_t *mm, uint64_t *share_l4,
 
     uint64_t begin = va_begin & ~0xFFFULL;
     uint64_t end = (va_end + 0xFFFULL) & ~0xFFFULL;
-    /* Caller's CR3: invlpg must hit the process TLB, not swapper's. */
+    /* Entering the direct map and restoring the caller flush local non-global
+     * translations. Only global leaves need a separate invalidation. */
     uint64_t caller_cr3 = paging_read_cr3();
     uint64_t mm_cr3 = mm->cr3 & ~0xFFFULL;
     mm_dm_ctx_t dm = mm_enter_direct_map();
@@ -891,17 +977,11 @@ int mm_unmap_user_range(mm_t *mm, uint64_t *share_l4,
         uint64_t page2m_lo = va & ~((uint64_t)PAGE_SIZE_2M - 1ULL);
         uint64_t page2m_hi = page2m_lo + PAGE_SIZE_2M;
         if (ent2 & PG_PS_2M) {
-            /*
-             * Only drop a whole 2MiB leaf when the unmap span covers it.
-             * Partial clears must stay 4K — wiping the huge leaf destroyed
-             * sibling anon pages (curl TLS body) → write(stdout) EFAULT →
-             * curl error 23 ("passed N returned 0").
-             */
             if (ent2 & PG_SOFT_OWNED)
                 goto out;
             if (begin <= page2m_lo && end >= page2m_hi) {
                 l2[l2i] = 0;
-                if ((caller_cr3 & ~0xFFFULL) == mm_cr3) {
+                if ((ent2 & PG_GLOBAL) && (caller_cr3 & ~0xFFFULL) == mm_cr3) {
                     paging_write_cr3(caller_cr3);
                     invlpg((void *)(uintptr_t)page2m_lo);
                     paging_write_cr3(mm_direct_map_cr3());
@@ -924,7 +1004,7 @@ int mm_unmap_user_range(mm_t *mm, uint64_t *share_l4,
             if (old & (PG_PRESENT | PG_SOFT_OWNED)) {
                 uint64_t old_pa = old & PG_ADDR_MASK;
                 l1[l1i] = 0;
-                if ((caller_cr3 & ~0xFFFULL) == mm_cr3) {
+                if ((old & PG_GLOBAL) && (caller_cr3 & ~0xFFFULL) == mm_cr3) {
                     paging_write_cr3(caller_cr3);
                     invlpg((void *)(uintptr_t)va);
                     paging_write_cr3(mm_direct_map_cr3());
@@ -1221,6 +1301,7 @@ mm_t *mm_clone_current(void) {
     }
     mm_dm_ctx_t dm = mm_enter_direct_map();
     memcpy(new_l4, (void*)src_l4, (size_t)PAGE_SIZE_4K);
+    new_l4[USER_SPARSE_BASE >> 39] = 0;
     mm_leave_direct_map(dm);
 
     m->pml4 = new_l4;
@@ -1256,6 +1337,7 @@ mm_t *mm_clone_from(mm_t *src) {
     uint64_t *src_l4 = (uint64_t *)(uintptr_t)(src_cr3 & ~0xFFFULL);
     mm_dm_ctx_t dm = mm_enter_direct_map();
     memcpy(new_l4, src_l4, (size_t)PAGE_SIZE_4K);
+    new_l4[USER_SPARSE_BASE >> 39] = 0;
     mm_leave_direct_map(dm);
 
     m->pml4 = new_l4;
@@ -2142,6 +2224,8 @@ static int mm_cow_mark_all_user_writable_walk(mm_t *child, mm_t *parent_for_vma,
      */
     mm_dm_ctx_t dm = mm_enter_direct_map();
     int rc = -1;
+    if (sparse_walk(parent_l4, USER_SPARSE_BASE, USER_SPARSE_END, child, 0))
+        goto out;
 
     for (int l4i = 0; l4i < 512; ++l4i) {
         uint64_t e4 = parent_l4[l4i];
@@ -3086,7 +3170,7 @@ static int mm_va_has_private_4k(mm_t *mm, uint64_t *share_l4, uint64_t va) {
 int mm_va_leaf_pa(mm_t *mm, uint64_t va, uint64_t *pa_out) {
     if (!mm || !mm->pml4 || !pa_out) return -1;
     va &= ~0xFFFULL;
-    if (va >= (uint64_t)MMIO_IDENTITY_LIMIT) return -1;
+    if (va >= (uint64_t)MMIO_IDENTITY_LIMIT && !user_sparse_range(va, 1)) return -1;
     int l4i = (int)((va >> 39) & 0x1FF);
     int l3i = (int)((va >> 30) & 0x1FF);
     int l2i = (int)((va >> 21) & 0x1FF);
@@ -3165,7 +3249,8 @@ static int mm_va_leaf_entry(mm_t *mm, uint64_t va, uint64_t *entry_out) {
 
 static int mm_user_leaf_pa_direct(mm_t *mm, uint64_t va, int write,
                                   uint64_t *pa_out) {
-    if (!mm || !mm->pml4 || !pa_out || va >= (uint64_t)MMIO_IDENTITY_LIMIT)
+    if (!mm || !mm->pml4 || !pa_out ||
+        (va >= (uint64_t)MMIO_IDENTITY_LIMIT && !user_sparse_range(va, 1)))
         return -1;
     uint64_t e4 = mm->pml4[(va >> 39) & 0x1FF];
     if ((e4 & (PG_PRESENT | PG_US)) != (PG_PRESENT | PG_US) ||
@@ -3359,8 +3444,33 @@ copy_done:
     return rc;
 }
 
+/* Unlike low identity mappings, a sparse user VA has no kernel alias at the
+ * same number. Resolve demand-zero / COW first, then copy via the owned PA. */
+static int mm_sparse_copy(mm_t *mm, uint64_t va, void *buf, size_t len, int write)
+{
+    while (len) {
+        uint64_t pa;
+        if (mm_user_leaf_pa(mm, va, write, &pa)) {
+            int present = !mm_user_leaf_pa(mm, va, 0, &pa);
+            int prot = user_vma_sparse_prot(mm, va);
+            if (!mm_sparse_fault(mm, va, prot, present | (write ? 2 : 0)))
+                return -1;
+        }
+        size_t chunk = PAGE_SIZE_4K - (va & (PAGE_SIZE_4K - 1));
+        if (chunk > len) chunk = len;
+        if (mm_user_memcpy_via_pa(mm, va, buf, chunk, write))
+            return -1;
+        va += chunk;
+        buf = (char *)buf + chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
 int mm_copy_to_user(mm_t *mm, mm_t *share_cmp_mm, uint64_t dst,
                     const void *src, size_t len) {
+    if (src && user_sparse_range(dst, len))
+        return mm_sparse_copy(mm, dst, (void *)src, len, 1);
     if (!mm || !src || !len || dst >= (uint64_t)MMIO_IDENTITY_LIMIT ||
         len > (size_t)((uint64_t)MMIO_IDENTITY_LIMIT - dst))
         return -1;
@@ -3385,6 +3495,8 @@ int mm_copy_to_user(mm_t *mm, mm_t *share_cmp_mm, uint64_t dst,
 }
 
 int mm_copy_from_user(mm_t *mm, void *dst, uint64_t src, size_t len) {
+    if (dst && user_sparse_range(src, len))
+        return mm_sparse_copy(mm, src, dst, len, 0);
     if (!mm || !dst || !len || src >= (uint64_t)MMIO_IDENTITY_LIMIT ||
         len > (size_t)((uint64_t)MMIO_IDENTITY_LIMIT - src))
         return -1;

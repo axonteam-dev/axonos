@@ -1,0 +1,4 @@
+#pragma once
+
+#define UNIX_STREAM_QUEUE_BYTES 8192
+#define UNIX_PACKET_QUEUE_BYTES 65536

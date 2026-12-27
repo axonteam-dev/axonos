@@ -114,8 +114,12 @@ twm = (lab / "twmrc").read_text()
 assert 'Button1 = : root : f.menu "main"' in twm
 assert 'Button3 = : root : f.menu "main"' in twm
 assert 'menu "main"' in twm and '"Terminal" f.exec "xterm &"' in twm
+for font in ("TitleFont", "MenuFont", "ResizeFont", "IconFont", "IconManagerFont"):
+    assert f'{font} "fixed"' in twm
+assert "LC_ALL=C /usr/bin/twm &" in (lab / "session.sh").read_text()
 defaults = (lab / "Xdefaults").read_text()
 assert "XTerm*background: black" in defaults and "XTerm*foreground: white" in defaults
+assert 'DISPLAY="${DISPLAY:-:0}"' in (lab / "session.sh").read_text()
 assert '("Xdefaults", "root/.Xdefaults")' in (lab / "run.py").read_text()
 prebuilt = (lab / "build-prebuilt.py").read_text()
 assert all(pkg in prebuilt for pkg in ("mesa-utils", "libgl1-mesa-dri", "libglx-mesa0"))

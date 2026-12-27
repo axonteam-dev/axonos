@@ -1,7 +1,7 @@
 #!/bin/sh
 # Classic X11 session in the disposable benchmark VM.
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export HOME=/root USER=root XDG_SESSION_TYPE=x11
+export HOME=/root USER=root XDG_SESSION_TYPE=x11 DISPLAY="${DISPLAY:-:0}"
 export XDG_RUNTIME_DIR=/run/user/0
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -9,7 +9,9 @@ if [ -x /usr/bin/xrdb ] && [ -r "$HOME/.Xdefaults" ]; then
     /usr/bin/xrdb -merge "$HOME/.Xdefaults" || true
 fi
 /usr/bin/xsetroot -solid '#526a70' &
-/usr/bin/twm &
+# The minimal X11 font set may not contain fonts for every system locale.
+# Keep twm's core-font matching in the C locale without changing applications.
+LC_ALL=C /usr/bin/twm &
 wm=$!
 /usr/bin/xterm -title AXON_CLASSIC_TERM -geometry 80x24+15+390 &
 /usr/bin/xclock -analog -geometry 120x120+525+25 &

@@ -49,6 +49,8 @@ struct ramfs_data_chunk {
 };
 static int pmm_ready(void) { return 0; }
 static void *pmm_alloc_page(void) { return NULL; }
+static int ramfs_charge_page(void) { return 0; }
+static void ramfs_uncharge_page(void) {}
 struct ramfs_node {
     size_t size;
     int chunked;

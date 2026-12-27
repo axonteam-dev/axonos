@@ -7,9 +7,13 @@
         #define OS_PREFIX "stable"
         #define OS_AUTHORS "Axon Team"
 
+#if defined(AXON_EXPERIMENTAL_SMP) && AXON_EXPERIMENTAL_SMP
+#define OS_BUILD_VERSION "#1 Multitasking " OS_NAME " " OS_PREFIX
+#else
+#define OS_BUILD_VERSION "#1 " OS_NAME " " OS_PREFIX
+#endif
+
         /* Syscall globals (defined in syscall64/syscall.c). */
-        extern uint64_t syscall_kernel_rsp0;
-extern uint64_t syscall_user_rsp_saved;
 extern uint64_t syscall_user_return_rip;
 extern uint64_t syscall_user_return_rax;
 /* Per-CPU int0x80 snapshot slots (SMP_MAX_CPUS entries each). */

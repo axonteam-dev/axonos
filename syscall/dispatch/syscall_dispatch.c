@@ -1,4 +1,6 @@
 #include <axonos.h>
+#include <syscall_entry.h>
+#include <unix_socket_limits.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -349,25 +351,18 @@ extern int syscall_pipe_watch_active;
 /* Helper exported from core/elf.c */
 extern uint64_t virt_to_phys(uint64_t va);
 
-/* Saved user RSP for syscall_entry64 (legacy/debug helper). */
-uint64_t syscall_user_rsp_saved = 0;
-/* Per-CPU saved user RIP/RSP for the int0x80 (isr_syscall) path.  The SYSCALL
- * prologue keeps its own single global snapshot (serialized by
- * syscall_entry_lock in syscall.S), while these per-CPU slots carry the values
- * written from the shared isr_syscall ISR so a concurrent SYSCALL on another
- * CPU cannot swap in a foreign RIP/RSP for fork/vfork return-site lookup. */
+/* Per-CPU saved user RIP/RSP for the int0x80 path. */
 uint64_t syscall_user_return_rip_pc[SMP_MAX_CPUS] = { 0 };
 uint64_t syscall_user_rsp_saved_pc[SMP_MAX_CPUS] = { 0 };
-/* Legacy global syscall stack top (kept for fallback/debug paths). */
-uint64_t syscall_kernel_rsp0 = 0;
-/* Per-APIC-id syscall stack tops. syscall_entry64 picks stack from this table. */
-uint64_t syscall_kernel_rsp0_by_apic[256] = { 0 };
-static uint64_t g_bind_cached_tid[256];
-static uint64_t g_bind_cached_rsp0[256];
 
-static inline int syscall_lapic_id(void) {
-    return (int)((*(volatile uint32_t *)(uintptr_t)0xFEE00020ULL) >> 24) & 0xFF;
-}
+static struct syscall_cpu_entry {
+    uint64_t stack_top;
+    uint64_t user_sp;
+} __attribute__((aligned(64))) syscall_cpu_entries[SMP_MAX_CPUS];
+_Static_assert(offsetof(struct syscall_cpu_entry, stack_top) == SYSCALL_ENTRY_STACK,
+               "syscall entry stack offset");
+_Static_assert(offsetof(struct syscall_cpu_entry, user_sp) == SYSCALL_ENTRY_USER_SP,
+               "syscall entry user SP offset");
 
 /* Logical (sched) CPU index for per-CPU slots; 16-bit TSC_AUX logical id. */
 static inline unsigned syscall_cpu_idx(void) {
@@ -378,37 +373,11 @@ static inline unsigned syscall_cpu_idx(void) {
 }
 
 void syscall_bind_kstack_for_thread(thread_t *t) {
-    int fast_tid = 0;
-    uint64_t sc_tid = 0;
-    int apic = syscall_lapic_id();
-    if (apic < 0 || apic >= 256) apic = 0;
-    if (t && t->syscall_kstack_top) {
-        fast_tid = 1;
-        sc_tid = t->tid ? t->tid : 1;
-        /* A task can migrate. CPU 0 having the right stack says nothing
-         * about the slot for the CPU that is about to enter userspace. */
-        if (g_bind_cached_tid[apic] == sc_tid &&
-            g_bind_cached_rsp0[apic] == t->syscall_kstack_top &&
-            syscall_kernel_rsp0_by_apic[apic] == t->syscall_kstack_top)
-            return;
-    }
-    uint64_t sp = 0;
-    if (t && t->syscall_kstack_top)
-        sp = t->syscall_kstack_top;
-    else if (syscall_kernel_rsp0)
-        sp = syscall_kernel_rsp0;
-    else
-        sp = syscall_kernel_rsp0_by_apic[apic];
-    if (!sp) return;
-    if (fast_tid && g_bind_cached_tid[apic] == sc_tid &&
-        g_bind_cached_rsp0[apic] == sp)
-        return;
-    syscall_kernel_rsp0_by_apic[apic] = sp;
-    syscall_kernel_rsp0 = sp;
-    if (fast_tid) {
-        g_bind_cached_tid[apic] = sc_tid;
-        g_bind_cached_rsp0[apic] = sp;
-    }
+    syscall_cpu_entries[syscall_cpu_idx()].stack_top = t ? t->syscall_kstack_top : 0;
+}
+
+uint64_t syscall_kernel_stack_top(void) {
+    return syscall_cpu_entries[syscall_cpu_idx()].stack_top;
 }
 
 /* Saved user RIP for SYSCALL path (RCX at syscall entry). Used by fork/vfork helpers. */
@@ -431,16 +400,12 @@ uint64_t syscall_user_saved_r8  = 0;
 uint64_t syscall_user_saved_r9  = 0;
 uint64_t syscall_user_saved_r10 = 0;
 uint64_t syscall_user_saved_rcx = 0;
-uint64_t syscall_user_saved_r11 = 0;
-/* Set to non-zero when user called exit/exit_group; handled in syscall_entry64. */
-uint64_t syscall_exit_to_shell_flag = 0;
 /* When non-zero, assembly entry will skip overwriting saved rax slot so trampoline-patched
    values remain in the syscall stack. apply_exec_trampoline sets this before returning. */
 uint64_t syscall_exec_trampoline_active = 0;
 /* per-thread saved values copied from syscall_entry64 globals at syscall start */
 
-__attribute__((noreturn)) void syscall_return_to_shell(void) {
-    syscall_exit_to_shell_flag = 0;
+static __attribute__((noreturn)) void syscall_return_to_shell(void) {
     thread_set_current_user(NULL);
     for (;;) { asm volatile("sti; hlt" ::: "memory"); }
 }
@@ -730,6 +695,9 @@ static int mmap_failure_trace;
 static unsigned mmap_failure_trace_count;
 /* Explicitly enabled only for disposable journald investigations. */
 static int journal_syscall_trace;
+/* Opt-in bounded timing for disposable tmpfiles startup investigations. */
+static int tmpfiles_syscall_trace;
+static int firefox_thread_trace;
 /* Opt-in probe for native DNS-over-TCP; the legacy bridge remains default
  * until ordinary TCP and resolver interoperability have been tested. */
 static int dns_tcp_native_probe;
@@ -752,6 +720,12 @@ void syscall_configure_init_trace(const char *cmdline) {
         if ((size_t)(p - start) == sizeof("journal.trace=1") - 1 &&
             memcmp(start, "journal.trace=1", sizeof("journal.trace=1") - 1) == 0)
             journal_syscall_trace = 1;
+        if ((size_t)(p - start) == sizeof("tmpfiles.trace=1") - 1 &&
+            memcmp(start, "tmpfiles.trace=1", sizeof("tmpfiles.trace=1") - 1) == 0)
+            tmpfiles_syscall_trace = 1;
+        if ((size_t)(p - start) == sizeof("firefox.threads=1") - 1 &&
+            memcmp(start, "firefox.threads=1", sizeof("firefox.threads=1") - 1) == 0)
+            firefox_thread_trace = 1;
         if ((size_t)(p - start) == sizeof("dns.tcp_native=1") - 1 &&
             memcmp(start, "dns.tcp_native=1", sizeof("dns.tcp_native=1") - 1) == 0)
             dns_tcp_native_probe = 1;
@@ -1569,8 +1543,7 @@ int syscall_try_handle_uaccess_fault(uint64_t fault_addr, uint64_t *resume_rip_o
 
 /* Debug helper: dump kernel syscall stack region around syscall_kernel_rsp0 */
 static void debug_dump_kernel_syscall_stack(void) {
-    extern uint64_t syscall_kernel_rsp0;
-    uint64_t base = (uint64_t)syscall_kernel_rsp0;
+    uint64_t base = syscall_kernel_stack_top();
     if (base == 0) return;
     if (base >= (uint64_t)MMIO_IDENTITY_LIMIT) return;
 }
@@ -2141,6 +2114,15 @@ static uint64_t fork_child_ret_rip(thread_t *cur) {
 
 static int clone_ensure_user_va(mm_t *mm, uint64_t va, int write) {
     uint64_t pa = 0;
+    if (mm && user_sparse_range(va, 1)) {
+        int prot = user_vma_sparse_prot(mm, va);
+        if (prot <= 0 || (write && !(prot & 2)))
+            return -1;
+        if (mm_user_leaf_pa(mm, va, write, &pa) == 0)
+            return 0;
+        unsigned present = mm_user_leaf_pa(mm, va, 0, &pa) == 0;
+        return mm_sparse_fault(mm, va, prot, present | (write ? 2 : 0)) ? 0 : -1;
+    }
     if (!mm || va < 0x1000ull || va >= (uint64_t)MMIO_IDENTITY_LIMIT)
         return -1;
     if (mm_user_leaf_pa(mm, va, write, &pa) == 0)
@@ -2716,6 +2698,7 @@ static int force_sigkill_thread_group(thread_t *any)
 
 enum {
     MSR_EFER  = 0xC0000080u,
+    MSR_KERNEL_GS_BASE = 0xC0000102u,
     MSR_STAR  = 0xC0000081u,
     MSR_LSTAR = 0xC0000082u,
     MSR_FMASK = 0xC0000084u,
@@ -3586,11 +3569,11 @@ typedef struct {
 } unix_fdpass_t;
 
 typedef struct unix_stream_conn {
-    uint8_t q01[8192];
+    uint8_t q01[UNIX_STREAM_QUEUE_BYTES];
     size_t q01_head;
     size_t q01_tail;
     size_t q01_count;
-    uint8_t q10[8192];
+    uint8_t q10[UNIX_STREAM_QUEUE_BYTES];
     size_t q10_head;
     size_t q10_tail;
     size_t q10_count;
@@ -4034,7 +4017,7 @@ static ssize_t unix_dgram_queue_send(unix_dgram_pair_t *pair, int dir,
                                     const void *data, size_t len, int from_user,
                                     thread_t *sender, int nonblock) {
     if (!pair) return -ENOTCONN;
-    if (len > 65536) return -EMSGSIZE;
+    if (len > UNIX_PACKET_QUEUE_BYTES) return -EMSGSIZE;
     if (len && (!data || (from_user && !user_range_ok(data, len)))) return -EFAULT;
     unix_dgram_msg_t *msg = (unix_dgram_msg_t *)kmalloc(sizeof(*msg) + len);
     if (!msg) return -ENOMEM;
@@ -4060,7 +4043,7 @@ static ssize_t unix_dgram_queue_send(unix_dgram_pair_t *pair, int dir,
             return -EPIPE;
         }
         if (pair->queued_messages[dir] < 64 &&
-            pair->queued_bytes[dir] <= 65536 - len) {
+            pair->queued_bytes[dir] <= UNIX_PACKET_QUEUE_BYTES - len) {
             if (pair->tail[dir]) pair->tail[dir]->next = msg;
             else pair->head[dir] = msg;
             pair->tail[dir] = msg;
@@ -8967,6 +8950,20 @@ static inline uint64_t ret_err(int e) {
 }
 
 /* fs_read historically returned -1 for generic VFS failures; map to EIO, not EPERM. */
+static void statfs_live_storage(struct statfs_k *st, const char *name) {
+    if (strcmp(name, "overlay") == 0 || strcmp(name, "overlayfs") == 0) {
+        st->f_type = 0x794c7630; /* OVERLAYFS_SUPER_MAGIC */
+        if (!overlayfs_has_builtin_upper())
+            return;
+    } else if (strcmp(name, "ramfs") != 0 && strcmp(name, "tmpfs") != 0) {
+        return;
+    }
+    if (ramfs_live_storage_blocks(&st->f_blocks, &st->f_bfree)) {
+        st->f_bavail = st->f_bfree;
+        st->f_files = st->f_ffree = 0; /* No separate inode quota. */
+    }
+}
+
 static inline uint64_t ret_read_err(ssize_t rr) {
     if (rr >= 0) return (uint64_t)rr;
     if (rr == -1) return ret_err(EIO);
@@ -9914,6 +9911,7 @@ static inline int user_range_ok(const void *uaddr, size_t nbytes) {
     uintptr_t start = (uintptr_t)uaddr;
     uintptr_t end = start + nbytes;
     if (end < start) return 0;
+    if (user_sparse_range(start, nbytes)) return 1;
     /* Linux user addresses: low identity through stack + AVX guard.
        Cap was USER_STACK_TOP and rejected valid pointers in the +2MiB
        overrun window — execve then returned EFAULT ("Bad address"). */
@@ -9931,6 +9929,7 @@ static inline int user_recv_range_ok(const void *uaddr, size_t nbytes) {
     uintptr_t start = (uintptr_t)uaddr;
     uintptr_t end = start + nbytes;
     if (end < start) return 0;
+    if (user_sparse_range(start, nbytes)) return 1;
     if (start < 0x00010000u) return 0;
     if (end > (uintptr_t)MMIO_IDENTITY_LIMIT) return 0;
     return 1;
@@ -9940,6 +9939,8 @@ static int copy_to_user_recv_safe(void *uptr, const void *kptr, size_t n) {
     if (!uptr || !kptr) return -1;
     if (n == 0) return 0;
     thread_t *t = uaccess_thread();
+    if (user_sparse_range((uintptr_t)uptr, n))
+        return t ? mm_copy_to_user(t->mm, NULL, (uintptr_t)uptr, kptr, n) : -1;
     if (uaccess_arm(t, uptr, n, &&fault, 1) != 0) return -1;
     volatile uint8_t *dst = (volatile uint8_t *)uptr;
     const uint8_t *src = (const uint8_t *)kptr;
@@ -13119,7 +13120,9 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
             /* clone3(cl_args, size) - glibc pthreads passes user stack; must use it or advise_stack_range assert fails */
             const void *cl_args_u = (const void*)(uintptr_t)a1;
             size_t cl_size = (size_t)a2;
-            if (!cl_args_u || cl_size < 64 || (uintptr_t)cl_args_u + 64 > (uintptr_t)MMIO_IDENTITY_LIMIT)
+            if (cl_size < 64)
+                return ret_err(EINVAL);
+            if (!user_range_ok(cl_args_u, 64))
                 return ret_err(EFAULT);
             uint64_t cl_buf[8];
             if (copy_from_user_raw(cl_buf, cl_args_u, 64) != 0) {
@@ -13164,12 +13167,20 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                 cgroup_can_fork(cur->process) != 0)
                 return ret_err(EAGAIN);
             if ((flags & CLONE3_PARENT_SETTID) &&
-                !user_range_ok((const void *)(uintptr_t)parent_tid_ptr, 4))
+                !user_range_ok((const void *)(uintptr_t)parent_tid_ptr, 4)) {
+                if (firefox_thread_trace)
+                    klogprintf("clone3: EFAULT stage=parent_tid va=%llx flags=%llx\n",
+                               (unsigned long long)parent_tid_ptr, (unsigned long long)flags);
                 return ret_err(EFAULT);
+            }
             if ((flags & (CLONE3_CHILD_SETTID |
                           CLONE3_CHILD_CLEARTID)) &&
-                !user_range_ok((const void *)(uintptr_t)child_tid_ptr, 4))
+                !user_range_ok((const void *)(uintptr_t)child_tid_ptr, 4)) {
+                if (firefox_thread_trace)
+                    klogprintf("clone3: EFAULT stage=child_tid va=%llx flags=%llx\n",
+                               (unsigned long long)child_tid_ptr, (unsigned long long)flags);
                 return ret_err(EFAULT);
+            }
             /* pthread clone3 uses an mmap-owned stack in the shared mm. */
             if (stack != 0 && (flags & CLONE3_CLONE_VM)) {
                 clone3_dbg(cur, 1, "enter",
@@ -13183,16 +13194,10 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                 if (stack_size == 0)
                     return ret_err(EINVAL);
                 uintptr_t stack_lo = (uintptr_t)stack;
-                if (stack_lo < 0x1000 || stack_lo >= (uintptr_t)MMIO_IDENTITY_LIMIT)
-                    return ret_err(EINVAL);
-                if (stack_size > (uint64_t)((uintptr_t)MMIO_IDENTITY_LIMIT - stack_lo))
+                if (!user_range_ok((const void *)stack_lo, stack_size))
                     return ret_err(EINVAL);
                 uintptr_t child_rsp = stack_lo + (uintptr_t)stack_size;
-                if (child_rsp <= stack_lo || child_rsp > (uintptr_t)MMIO_IDENTITY_LIMIT)
-                    return ret_err(EINVAL);
                 /* Linux clone3: sp = stack + stack_size, no kernel re-align. */
-                if (child_rsp <= stack_lo || child_rsp >= (uintptr_t)MMIO_IDENTITY_LIMIT)
-                    return ret_err(EINVAL);
 
                 {
                     if (!cur->mm || clone_ensure_user_va(cur->mm, saved_rcx, 0) != 0) {
@@ -13275,7 +13280,8 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                 child->sas_ss_size = 0;
                 child->sas_ss_flags = SS_DISABLE;
                 if ((flags & CLONE3_CLONE_SETTLS) && tls != 0 &&
-                    tls >= 0x1000 && tls < (uint64_t)MMIO_IDENTITY_LIMIT) {
+                    tls >= 0x1000 && (tls < (uint64_t)MMIO_IDENTITY_LIMIT ||
+                                      user_sparse_range(tls, 1))) {
                     child->user_fs_base = tls;
                 } else {
                     child->user_fs_base = cur->user_fs_base;
@@ -15143,7 +15149,7 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
             snprintf(u.sysname, sizeof(u.sysname), "Linux");
             snprintf(u.nodename, sizeof(u.nodename), "%s", uts_hostname_get());
             snprintf(u.release, sizeof(u.release), "%s-%s", OS_VERSION, OS_NAME);
-            snprintf(u.version, sizeof(u.version), "#1 SMP %s %s", OS_NAME, OS_PREFIX);
+            snprintf(u.version, sizeof(u.version), "%s", OS_BUILD_VERSION);
             snprintf(u.machine, sizeof(u.machine), "x86_64");
             snprintf(u.domainname, sizeof(u.domainname), "%s", uts_domainname_get());
             if (copy_to_user_safe(up, &u, sizeof(u)) != 0) return ret_err(EFAULT);
@@ -17532,12 +17538,24 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                 SOL_SOCKET_LOCAL = 1,
                 SO_TYPE_LOCAL = 3,
                 SO_ERROR_LOCAL = 4,
+                SO_SNDBUF_LOCAL = 7,
                 SO_ACCEPTCONN_LOCAL = 30,
                 SO_PROTOCOL_LOCAL = 38,
                 SO_DOMAIN_LOCAL = 39,
                 SOL_IPV6_LOCAL = 41,
                 IPV6_V6ONLY_LOCAL = 26
             };
+            if (level == SOL_SOCKET_LOCAL && optname == SO_SNDBUF_LOCAL &&
+                s->sock_domain == AF_UNIX_LOCAL) {
+                int bytes = s->type_base == SOCK_STREAM_LOCAL ?
+                    UNIX_STREAM_QUEUE_BYTES : UNIX_PACKET_QUEUE_BYTES;
+                if ((int32_t)olen < 0) return ret_err(EINVAL);
+                if (olen > sizeof(bytes)) olen = sizeof(bytes);
+                if ((olen && copy_to_user_safe(optval_u, &bytes, olen) != 0) ||
+                    copy_to_user_safe(optlen_u, &olen, sizeof(olen)) != 0)
+                    return ret_err(EFAULT);
+                return 0;
+            }
             if (level == SOL_SOCKET_LOCAL &&
                 (optname == SO_TYPE_LOCAL || optname == SO_DOMAIN_LOCAL ||
                  optname == SO_ACCEPTCONN_LOCAL || optname == SO_PROTOCOL_LOCAL)) {
@@ -18885,30 +18903,29 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
 #if defined(AXON_EXPERIMENTAL_SMP) && AXON_EXPERIMENTAL_SMP
             mask = smp_online_cpus();
 #endif
+            if (cur->sched_cpu_mask)
+                mask &= cur->sched_cpu_mask;
             if (copy_to_user_safe(mask_u, &mask, sizeof(mask)) != 0) return ret_err(EFAULT);
             return sizeof(mask);
         }
         case SYS_sched_setaffinity: {
-            /* Userspace is restricted to BSP; intersect requested mask with it. */
             int pid = (int)a1;
             size_t len = (size_t)a2;
             const void *mask_u = (const void *)(uintptr_t)a3;
             uint64_t self = linux_task_tid(cur);
             if (pid != 0 && (uint64_t)pid != self) return ret_err(ESRCH);
             if (len == 0) return ret_err(EINVAL);
-            uint8_t first;
-            if (!mask_u || copy_from_user_raw(&first, mask_u, 1) != 0) return ret_err(EFAULT);
-            if (!(first & 1)) return ret_err(EINVAL);
-#if defined(AXON_EXPERIMENTAL_SMP) && AXON_EXPERIMENTAL_SMP
-            /* Per-task affinity is not implemented yet. Do not report success
-             * for a restricted mask which the scheduler cannot enforce. */
-            uint64_t requested = 0;
+            uint32_t requested = 0;
             size_t copy = len < sizeof(requested) ? len : sizeof(requested);
-            if (copy_from_user_raw(&requested, mask_u, copy) != 0)
+            if (!mask_u || copy_from_user_raw(&requested, mask_u, copy) != 0)
                 return ret_err(EFAULT);
-            if ((requested & smp_online_cpus()) != smp_online_cpus())
-                return ret_err(EOPNOTSUPP);
+            uint32_t eligible = 1;
+#if defined(AXON_EXPERIMENTAL_SMP) && AXON_EXPERIMENTAL_SMP
+            eligible = smp_online_cpus();
 #endif
+            requested &= eligible;
+            if (!requested) return ret_err(EINVAL);
+            thread_set_cpu_mask(cur, requested);
             return 0;
         }
         case SYS_sched_setscheduler: {
@@ -19381,13 +19398,7 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
             ksf.f_type = 0x01021994; /* TMPFS_MAGIC default */
             ksf.f_bsize = (long)block_size;
             ksf.f_frsize = (long)block_size;
-            /*
-             * The overlay upper and tmpfs store file payloads in kmalloc.
-             * Linux statfs reports the allocator backing the writable mount;
-             * expose that arena instead of the old fixed 4 MiB/2 MiB stub.
-             * Keep a reserve so package extraction cannot consume memory
-             * needed by the scheduler, networking, and filesystem metadata.
-             */
+            /* Legacy fallback for mounts without storage accounting. */
             total_bytes = (uint64_t)heap_total_bytes();
             free_bytes = (uint64_t)heap_free_bytes();
             if (total_bytes < block_size)
@@ -19451,8 +19462,9 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                         ksf.f_type = 0x73717368;
                         ksf.f_bfree = ksf.f_bavail = 0;
                         ksf.f_flags |= 1; /* ST_RDONLY */
-                    } else if (strcmp(md->ops->name, "overlay") == 0 || strcmp(md->ops->name, "overlayfs") == 0)
-                        ksf.f_type = 0x794c7630;
+                    } else {
+                        statfs_live_storage(&ksf, md->ops->name);
+                    }
                 }
                 if (copy_to_user_safe(buf_u, &ksf, sizeof(ksf)) != 0) return ret_err(EFAULT);
                 return 0;
@@ -19502,9 +19514,8 @@ static uint64_t __attribute__((optimize("Os"))) syscall_do_inner(
                     ksf.f_type = 0x73717368;
                     ksf.f_bfree = ksf.f_bavail = 0;
                     ksf.f_flags |= 1;
-                } else if (strcmp(md->ops->name, "overlay") == 0 ||
-                           strcmp(md->ops->name, "overlayfs") == 0) {
-                    ksf.f_type = 0x794c7630;
+                } else {
+                    statfs_live_storage(&ksf, md->ops->name);
                 }
             }
             if (copy_to_user_safe(buf_u, &ksf, sizeof(ksf)) != 0) return ret_err(EFAULT);
@@ -25956,11 +25967,8 @@ kfree(path);
                 return ret_err(EFAULT);
             return 0;
         }
-        case SYS_madvise: {
-            /* madvise(addr, length, advice) - syscall 28; glibc/apm uses MADV_DONTNEED etc.; stub success */
-            (void)a1; (void)a2; (void)a3;
-            return 0;
-        }
+        case SYS_madvise:
+            return user_syscall_madvise(cur, a1, a2, (int)a3);
         case SYS_mprotect: {
             uint64_t mr = user_syscall_mprotect(a1, a2, a3);
             if ((int64_t)mr < 0 && pid1_dl_trace_thread(cur)) {
@@ -26157,8 +26165,7 @@ kfree(path);
                 thread_schedule();
                 for (;;) asm volatile("sti; hlt" ::: "memory");
             }
-            syscall_exit_to_shell_flag = 1;
-            return 0;
+            syscall_return_to_shell();
         }
         case SYS_exit_group: {
             (void)a1;
@@ -26264,8 +26271,7 @@ if (is_watch_proc(cur)) {
                 thread_yield();
                 for (;;) asm volatile("sti; hlt" ::: "memory");
             }
-            syscall_exit_to_shell_flag = 1;
-            return 0;
+            syscall_return_to_shell();
         }
         case SYS_rt_sigreturn: {
             /* rt_sigreturn: restore from ucontext on user stack. RSP at entry = ucontext. */
@@ -26839,6 +26845,47 @@ static void syscall_xorg_visual_trace(int entering, uint64_t num,
 }
 
 /* Temporary serial trace around the large VMware framebuffer mapping. */
+/* gettid ignores its arguments. The diagnostic libc wrapper marks just the
+ * pthread_create interval with these arguments; ordinary callers see the
+ * usual Linux TID. Retain the tail, even when every syscall succeeded. */
+static void firefox_record_thread_call(thread_t *t, uint64_t nr, uint64_t a1,
+                                       uint64_t a2, uint64_t a3, uint64_t ret)
+{
+    enum { SLOTS = 16, DEPTH = 16 };
+    struct sample { uint64_t nr, a1, a2, a3, ret; };
+    static struct {
+        uint64_t tid, count;
+        struct sample tail[DEPTH];
+    } slots[SLOTS];
+    if (!t || !smp_single_cpu_execution())
+        return;
+    unsigned slot = t->tid % SLOTS;
+    if (nr == SYS_gettid && a1 == 0x41584f4e50544852ULL) {
+        if (a2 == 1) {
+            slots[slot].tid = t->tid;
+            slots[slot].count = 0;
+        } else if (a2 == 2 && slots[slot].tid == t->tid) {
+            uint64_t count = slots[slot].count;
+            slots[slot].tid = 0;
+            if (a3) {
+                klogprintf("pthread-fail: pid=%llu tid=%llu rc=%llu calls=%llu\n",
+                           (unsigned long long)process_pid(t), (unsigned long long)linux_task_tid(t),
+                           (unsigned long long)a3, (unsigned long long)count);
+                for (uint64_t i = count > DEPTH ? count - DEPTH : 0; i < count; i++) {
+                    struct sample *s = &slots[slot].tail[i % DEPTH];
+                    klogprintf("pthread-call: nr=%llu a1=%llx a2=%llx a3=%llx ret=%lld\n",
+                               (unsigned long long)s->nr, (unsigned long long)s->a1,
+                               (unsigned long long)s->a2, (unsigned long long)s->a3,
+                               (long long)(int64_t)s->ret);
+                }
+            }
+        }
+    } else if (t->tid && slots[slot].tid == t->tid) {
+        slots[slot].tail[slots[slot].count++ % DEPTH] =
+            (struct sample){ nr, a1, a2, a3, ret };
+    }
+}
+
 static int xdiag_fb_trace_armed;
 static unsigned xdiag_fb_trace_left = 160;
 static int xdiag_socket_armed;
@@ -27216,6 +27263,9 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
         num == SYS_clone3 || num == SYS_execve || num == SYS_rt_sigprocmask ||
         num == SYS_close)
         syscall_xrdb_page_debug(trace_t, num, "enter");
+    int tmpfiles_timed = tmpfiles_syscall_trace && trace_t && trace_t->name[0] &&
+        strstr(trace_t->name, "systemd-tmpfile");
+    uint64_t tmpfiles_start = tmpfiles_timed ? time_monotonic_ms() : 0;
     uint64_t ret;
     if (trace_t && trace_t->process && trace_t->process->seccomp_mode) {
         enum {
@@ -27237,6 +27287,10 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
             break;
         case SECCOMP_RET_ERRNO_K:
             ret = ret_err((int)(action & 0xffffu));
+            if (firefox_thread_trace && num == SYS_clone3 && (int64_t)ret == -EFAULT)
+                klogprintf("clone3: EFAULT stage=seccomp pid=%llu tid=%llu\n",
+                           (unsigned long long)process_pid(trace_t),
+                           (unsigned long long)linux_task_tid(trace_t));
             break;
         case SECCOMP_RET_TRAP_K:
             thread_set_pending_signal(trace_t, 31 /* SIGSYS */);
@@ -27381,6 +27435,30 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
     }
     if (num == SYS_mmap || num == SYS_munmap || num == SYS_mprotect)
         syscall_xfce_map_record(trace_t, num, a1, a2, a3, a4, a5, a6, ret);
+    if (firefox_thread_trace)
+        firefox_record_thread_call(trace_t, num, a1, a2, a3, ret);
+    if (firefox_thread_trace && trace_t && num == SYS_clone3 && (int64_t)ret == -EFAULT) {
+        uint64_t args[8];
+        if (a2 >= sizeof(args) &&
+            copy_from_user_raw(args, (const void *)(uintptr_t)a1, sizeof(args)) == 0)
+            klogprintf("clone3-fields: flags=%llx ptid=%llx ctid=%llx stack=%llx size=%llx tls=%llx\n",
+                       (unsigned long long)args[0], (unsigned long long)args[3],
+                       (unsigned long long)args[2], (unsigned long long)args[5],
+                       (unsigned long long)args[6], (unsigned long long)args[7]);
+    }
+    if (firefox_thread_trace && trace_t && (int64_t)ret == -EFAULT) {
+        static unsigned reports;
+        thread_t *leader = trace_t->process ? trace_t->process->leader : NULL;
+        if ((strstr(trace_t->proc_exe, "firefox") ||
+             (leader && strstr(leader->proc_exe, "firefox"))) &&
+            __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 128) {
+            klogprintf("firefox-efault: pid=%llu tid=%llu nr=%llu a1=%llx a2=%llx a3=%llx\n",
+                       (unsigned long long)process_pid(trace_t),
+                       (unsigned long long)linux_task_tid(trace_t), (unsigned long long)num,
+                       (unsigned long long)a1, (unsigned long long)a2,
+                       (unsigned long long)a3);
+        }
+    }
     if (trace_t && (num == SYS_clone || num == SYS_clone3) &&
         (int64_t)ret == -(int64_t)EFAULT)
         klogprintf("clone-error: name=%s nr=%llu a1=0x%llx a2=0x%llx a3=0x%llx a4=0x%llx a5=0x%llx\n",
@@ -27423,6 +27501,18 @@ uint64_t syscall_do(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3, uint64_
             (unsigned long long)num, (long long)(int64_t)ret,
             (unsigned long long)a1, (unsigned long long)a2,
             (unsigned long long)a3, (unsigned long long)a4);
+    }
+    if (tmpfiles_timed) {
+        static unsigned tmpfiles_slow_budget = 256;
+        uint64_t duration = time_monotonic_ms() - tmpfiles_start;
+        if (duration >= 20 && tmpfiles_slow_budget) {
+            tmpfiles_slow_budget--;
+            klogprintf("tmpfiles-slow: pid=%llu nr=%llu ms=%llu ret=%lld a1=0x%llx a2=0x%llx a3=0x%llx\n",
+                (unsigned long long)process_pid(trace_t),
+                (unsigned long long)num, (unsigned long long)duration,
+                (long long)(int64_t)ret, (unsigned long long)a1,
+                (unsigned long long)a2, (unsigned long long)a3);
+        }
     }
     if (journal_syscall_trace && trace_t && trace_t->name[0] &&
         strstr(trace_t->name, "systemd-journa") &&
@@ -27805,15 +27895,12 @@ void isr_syscall(cpu_registers_t* regs) {
     /* Match wake_up_new_task ordering on the int 0x80 compatibility path. */
     (void)syscall_publish_deferred_fork_child();
     syscall_restore_user_fs_before_iretq();
-    /* If userspace called exit/exit_group via int0x80 path, do not iret back to ring3. */
-    if (syscall_exit_to_shell_flag) {
-        syscall_return_to_shell();
-    }
 }
 
 /* SYSCALL MSRs are local to each CPU. Do not redo global syscall, keyring or
  * network initialization when preparing an application processor. */
 void syscall_init_cpu(void) {
+    msr_write_u64(MSR_KERNEL_GS_BASE, (uint64_t)(uintptr_t)&syscall_cpu_entries[syscall_cpu_idx()]);
     uint64_t efer = msr_read_u64(MSR_EFER);
     efer |= 1ULL; /* EFER.SCE */
     msr_write_u64(MSR_EFER, efer);

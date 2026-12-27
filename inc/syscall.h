@@ -245,14 +245,12 @@ void syscall_restore_user_fs_before_iretq(void);
 uint64_t syscall_maybe_vfork_wait(uint64_t parent_ret);
 /* Program per-CPU x86-64 syscall MSRs without repeating global initialization. */
 void syscall_init_cpu(void);
-/* Point this CPU's syscall_entry64 stack at t's private kstack (or global default). */
+/* Point this CPU's syscall entry at the task's private kernel stack. */
 void syscall_bind_kstack_for_thread(thread_t *t);
+uint64_t syscall_kernel_stack_top(void);
 /* Linux fork child: iretq from cloned syscall GPR frame with rax=0. */
 __attribute__((noreturn)) void syscall_child_return_from_frame(uint64_t *frame);
 
-/* Control flag and helper for syscall_entry64. */
-extern uint64_t syscall_exit_to_shell_flag;
-__attribute__((noreturn)) void syscall_return_to_shell(void);
 /* Terminate current user thread after fatal trap (GPF etc.); schedule parent/shell. */
 void syscall_user_fatal_exit(int signo);
 /* Bounded OpenRC spawn/pipe diagnostics; no scheduling or user-memory reads. */

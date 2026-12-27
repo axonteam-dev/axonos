@@ -1003,6 +1003,7 @@ static int initfs_mount_squashfs_region(const void *mod_ptr, size_t mod_size) {
         klogprintf("initfs: overlayfs_mount_root failed\n");
         return -1;
     }
+    ramfs_limit_live_storage();
     klogprintf("initfs: squashfs mounted at / via ramfs overlay (%u bytes)\n",
                (unsigned)mod_size);
     return 0;

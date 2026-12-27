@@ -20,7 +20,7 @@ program = r'''
 #define AXON_EXPERIMENTAL_SMP 1
 #define SMP_MAX_CPUS 4
 enum { THREAD_READY, THREAD_RUNNING, THREAD_BLOCKED };
-typedef struct { int state, vfork_waiting, idle, bound_cpu, ring; } thread_t;
+typedef struct { int state, vfork_waiting, idle, bound_cpu, ring; unsigned sched_cpu_mask; } thread_t;
 static thread_t *current_cpu[SMP_MAX_CPUS];
 static int thread_is_any_idle(const thread_t *t) { return t->idle; }
 ''' + source[start:end] + source[reap_start:reap_end] + r'''
@@ -35,6 +35,10 @@ int main(void) {
     assert(thread_ready_on_cpu_nolock(&t, 0));
     current_cpu[0] = 0;
     assert(!thread_on_any_cpu_nolock(&t));
+    t.sched_cpu_mask = 2;
+    assert(!thread_ready_on_cpu_nolock(&t, 0));
+    assert(thread_ready_on_cpu_nolock(&t, 1));
+    t.sched_cpu_mask = 0;
     t.bound_cpu = 0;
     assert(!thread_ready_on_cpu_nolock(&t, 1));
     assert(thread_ready_on_cpu_nolock(&t, 0));

@@ -12,6 +12,7 @@ function = source[start:end]
 
 harness = r"""
 #include <stdint.h>
+#include "user_layout.h"
 #include <assert.h>
 #include <stdio.h>
 #define EINVAL 22
@@ -64,5 +65,5 @@ with tempfile.TemporaryDirectory(prefix="futex-key-") as tmp:
     binary = Path(tmp) / "test"
     cfile.write_text(harness)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    str(cfile), "-o", str(binary)], check=True)
+                    "-iquote", str(root / "inc"), str(cfile), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

@@ -208,6 +208,8 @@ static int thread_ready_on_cpu_nolock(const thread_t *t, int cpu) {
                 return 0;
         if (t->bound_cpu >= 0 && t->bound_cpu != cpu)
                 return 0;
+        if (t->ring == 3 && t->sched_cpu_mask && !(t->sched_cpu_mask & (1u << cpu)))
+                return 0;
         /* A wake can mark a blocking task READY before its CPU has actually
          * switched away. Never run the same task and kernel stack on another
          * CPU during that window. sched_lock protects current_cpu[]. */
@@ -220,6 +222,19 @@ static int thread_ready_on_cpu_nolock(const thread_t *t, int cpu) {
                 return 0;
 #endif
         return 1;
+}
+
+void thread_set_cpu_mask(thread_t *t, uint32_t mask) {
+        unsigned long flags;
+        acquire_irqsave(&sched_lock, &flags);
+        t->sched_cpu_mask = mask;
+        int cpu = smp_sched_cpu_id();
+        int migrate = !(mask & (1u << cpu));
+        if (migrate && t->bound_cpu == cpu)
+                t->bound_cpu = -1;
+        release_irqrestore(&sched_lock, flags);
+        if (migrate)
+                thread_yield();
 }
 
 /* The task's state may already be TERMINATED while it is still executing its
@@ -823,6 +838,7 @@ static thread_t* thread_create_with_state(void (*entry)(void), const char* name,
         t->umask = creator ? creator->umask : 0022;
         t->sched_fifo_seq = 0;
         t->sched_vruntime = creator ? creator->sched_vruntime : 0;
+        t->sched_cpu_mask = creator ? creator->sched_cpu_mask : 0;
         t->start_ticks = timer_ticks;
         t->sleep_until = 0;
         strncpy(t->name, name, sizeof(t->name));
@@ -924,10 +940,13 @@ thread_t* thread_register_user(uint64_t user_rip, uint64_t user_rsp, const char*
         }
         {
                 void *sc_mem = kmalloc(SYSCALL_KSTACK_SIZE + 16);
-                if (sc_mem) {
-                        t->syscall_kstack_raw = sc_mem;
-                        t->syscall_kstack_top = (uint64_t)sc_mem + SYSCALL_KSTACK_SIZE;
+                if (!sc_mem) {
+                        fpu_thread_destroy(t);
+                        kfree(t);
+                        return NULL;
                 }
+                t->syscall_kstack_raw = sc_mem;
+                t->syscall_kstack_top = (uint64_t)sc_mem + SYSCALL_KSTACK_SIZE;
         }
         {
                 uint64_t *kbuf = (uint64_t *)kmalloc(16 * sizeof(uint64_t));
@@ -958,6 +977,7 @@ thread_t* thread_register_user(uint64_t user_rip, uint64_t user_rsp, const char*
         if (tc) {
                 t->nice = tc->nice;
                 t->sched_vruntime = tc->sched_vruntime;
+                t->sched_cpu_mask = tc->sched_cpu_mask;
                 t->uid = tc->uid;
                 t->euid = tc->euid;
                 t->suid = tc->suid;
@@ -1579,13 +1599,9 @@ void thread_schedule() {
                         if (t->vfork_waiting)
                                 continue;
                          /*
-                          * syscall_entry64 still has a legacy global register/RSP
-                         * snapshot used by the assembly prologue.  Two ring-3
-                         * tasks entering SYSCALL on separate CPUs overwrite that
-                         * snapshot before C can copy it to thread-local storage.
-                         * Keep userspace on BSP until that entry ABI is entirely
-                          * per-CPU; kernel/idle work may still run on APs. The
-                          * experimental option deliberately lifts this guard.
+                          * Keep userspace on the boot CPU by default. Per-CPU
+                          * syscall entry does not resolve concurrent page-table
+                          * changes or remote TLB invalidation.
                          */
 #if !defined(AXON_EXPERIMENTAL_SMP) || !AXON_EXPERIMENTAL_SMP
                         if (t->ring == 3 && my_cpu != 0)

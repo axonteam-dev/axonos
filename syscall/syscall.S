@@ -1,9 +1,7 @@
-.global syscall_entry64
+#include <syscall_entry.h>
 
+.global syscall_entry64
 .extern syscall_do
-.extern syscall_kernel_rsp0
-.extern syscall_kernel_rsp0_by_apic
-.extern syscall_user_rsp_saved
 .extern syscall_user_return_rax
 .extern syscall_user_saved_rbx
 .extern syscall_user_saved_rbp
@@ -18,9 +16,6 @@
 .extern syscall_user_saved_r9
 .extern syscall_user_saved_r10
 .extern syscall_user_saved_rcx
-.extern syscall_user_saved_r11
-.extern syscall_exit_to_shell_flag
-.extern syscall_return_to_shell
 .extern syscall_snapshot_user_regs
 .extern syscall_restore_user_fs_before_iretq
 .extern syscall_finalize_user_frame
@@ -32,10 +27,8 @@
 // Assumptions/constraints (current AxonOS design):
 // - Kernel and user share one address space (identity-mapped below 4GiB)
 // - We return to ring3 via IRETQ (not SYSRET), so we can use existing USER_CS/USER_DS
-// - syscall_kernel_rsp0_by_apic is set by syscall_bind_kstack_for_thread() (per-thread
-//   64KiB stack), NOT by tss_set_rsp0(). Do not
-//   thread_yield()/schedule from inside syscall_do: another thread's syscall would
-//   clobber this CPU's syscall stack frame → double fault / triple fault.
+// - syscall_bind_kstack_for_thread() publishes this CPU's current task stack.
+//   The syscall frame stays on that task's stack when it blocks.
 //
 // Syscall ABI:
 //   rax = nr
@@ -45,47 +38,16 @@
 // We preserve all GPRs and only change rax (return value), rcx/r11 are restored and used for iret frame
 //
 
-// Spinlock serializing the SYSCALL entry prologue.  The prologue records the
-// user RSP and RFLAGS into the global slots syscall_user_rsp_saved and
-// syscall_user_saved_r11 and re-reads them a few instructions later to build
-// the iret frame; without serialization a second CPU entering SYSCALL at the
-// same time would clobber those slots in between.  At entry every GPR is
-// live (SYSCALL only clobbers rcx/r11, and both still hold user values we
-// must preserve), so the lock is taken with a register-free lock bts that
-// only touches the EFLAGS flags register.  MSR_FMASK clears IF/DF on entry,
-// so the window cannot be interrupted; kernel-mode IRQ handlers never
-// schedule, so the holder always completes.  Released once the prologue has
-// consumed both global slots.
-.section .data
-.align 8
-.globl syscall_entry_lock
-syscall_entry_lock:
-        .quad 0
 .text
 
 syscall_entry64:
     cld
-    // Acquire entry prologue lock (no GPR used; only flags clobbered).
-.on_entry_lock_retry:
-    lock    btsq $0, syscall_entry_lock(%rip)
-    jc      .on_entry_lock_retry
-    // Save user RFLAGS image from r11 before using it as scratch.
-    movq    %r11, syscall_user_saved_r11(%rip)
-    // Save user RSP and switch to kernel syscall stack (only if set).
-    movq    %rsp, syscall_user_rsp_saved(%rip)
-    // Choose kernel stack by local APIC ID first; fallback to legacy global.
-    movabsq $0xFEE00020, %r11       // LAPIC ID register
-    movl    (%r11), %r11d
-    shrl    $24, %r11d               // APIC ID in bits 31:24
-    movq    syscall_kernel_rsp0_by_apic(,%r11,8), %r11
-    testq   %r11, %r11
-    jnz     .have_syscall_rsp0
-    movq    syscall_kernel_rsp0(%rip), %r11
-.have_syscall_rsp0:
-    testq   %r11, %r11
-    je      .no_switch_syscall_stack
-    movq    %r11, %rsp
-.no_switch_syscall_stack:
+    // All GPRs are live. Access local entry state without clobbering one.
+    // FMASK keeps interrupts disabled until the task's frame is complete.
+    swapgs
+    lfence
+    movq    %rsp, %gs:SYSCALL_ENTRY_USER_SP
+    movq    %gs:SYSCALL_ENTRY_STACK, %rsp
 
     /* Reserve aligned space for the five-word IRETQ frame appended after
      * frame[0..14]. Without this, the frame would overrun the syscall stack. */
@@ -93,7 +55,8 @@ syscall_entry64:
 
     // Store this syscall's user RSP on the kernel stack too.
     // Frame consumers in C expect frame[15] = saved user RSP.
-    pushq   syscall_user_rsp_saved(%rip)
+    pushq   %gs:SYSCALL_ENTRY_USER_SP
+    swapgs  // Leave the user GS base in place throughout the C code.
 
     // Save registers (order matches our offset math below).
     pushq   %rax
@@ -106,16 +69,11 @@ syscall_entry64:
     pushq   %r8
     pushq   %r9
     pushq   %r10
-    pushq   syscall_user_saved_r11(%rip)
+    pushq   %r11
     pushq   %r12
     pushq   %r13
     pushq   %r14
     pushq   %r15
-
-    // RSP and RFLAGS are now on the task's stack. The remaining registers are
-    // copied directly from this frame into the thread by the helper below.
-    // Do not serialize unrelated global debug snapshots on every syscall.
-    lock    btrq $0, syscall_entry_lock(%rip)
 
     // Snapshot saved user regs into current thread (per-thread, avoids globals).
     // Pass pointer to saved frame (rsp points to r15).
@@ -171,17 +129,6 @@ syscall_entry64:
     call    maybe_deliver_pending_signal
     popq    %rax
     addq    $8, %rsp
-
-    // If userspace requested exit(), do not return back to ring3.
-    // Jump back to kernel shell loop instead.
-    movq    syscall_exit_to_shell_flag(%rip), %r12
-    testq   %r12, %r12
-    jz      .ret_to_user
-    // reset stack to top and tail-call kernel helper (noreturn)
-    movq    syscall_kernel_rsp0(%rip), %rsp
-    call    syscall_return_to_shell
-
-.ret_to_user:
 
     // Always write rax. execve's trampoline rax is 0, same as syscall_do's
     // success return. A global "skip rax write" flag is stolen by the vfork

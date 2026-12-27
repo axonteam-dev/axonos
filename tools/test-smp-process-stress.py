@@ -15,8 +15,12 @@ with tempfile.TemporaryDirectory(prefix="smp-process-stress-", dir="/tmp/opencod
     wait_any = "--wait-any" in sys.argv
     if wait_any:
         sys.argv.remove("--wait-any")
+    affinity = "--affinity" in sys.argv
+    if affinity:
+        sys.argv.remove("--affinity")
     fixture = (root / "tools/shared-anon-lab/smp-process-stress.c").read_text()
-    (lab.HERE / "guest.c").write_text(f"#define WAIT_ANY {int(wait_any)}\n" + fixture)
+    (lab.HERE / "guest.c").write_text(
+        f"#define WAIT_ANY {int(wait_any)}\n#define TEST_AFFINITY {int(affinity)}\n" + fixture)
     if "--cpus" in sys.argv or any(arg.startswith("--cpus=") for arg in sys.argv):
         raise SystemExit("this fixture requires exactly four CPUs")
     sys.argv.extend(["--cpus", "4"])

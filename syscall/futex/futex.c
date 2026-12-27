@@ -10,6 +10,7 @@
 #include <vga.h>
 #include <mm.h>
 #include <user_vma.h>
+#include <user_layout.h>
 #include <klog.h>
 #include <timekeeping.h>
 
@@ -78,7 +79,6 @@ static futex_node_t *futex_find_node(uintptr_t key, mm_t *owner, int create) {
 /* Copy 32-bit value from user; return 0 on success, -EFAULT on error. */
 static int read_u32_user(uint32_t *out, uintptr_t uaddr) {
     if (!out) return -EINVAL;
-    if (uaddr + sizeof(uint32_t) > (uintptr_t)MMIO_IDENTITY_LIMIT) return -EFAULT;
     thread_t *cur = thread_current();
     return cur && cur->mm && mm_copy_from_user(cur->mm, out, uaddr, sizeof(*out)) == 0 ? 0 : -EFAULT;
 }
@@ -125,7 +125,8 @@ static uint64_t futex_now_ns(int realtime) {
 static int futex_key(thread_t *cur, uintptr_t address, int private,
                      uintptr_t *key, mm_t **owner) {
     if (address & 3) return -EINVAL;
-    if (address < 0x1000 || address > (uintptr_t)MMIO_IDENTITY_LIMIT - 4 || !cur->mm)
+    if (address < 0x1000 || !cur->mm ||
+        (address > (uintptr_t)MMIO_IDENTITY_LIMIT - 4 && !user_sparse_range(address, 4)))
         return -EFAULT;
     if (private) { *owner = cur->mm; *key = address; return 0; }
     uint64_t pa;

@@ -177,6 +177,9 @@ int mm_unmap_user_range(mm_t *mm, uint64_t *share_l4,
 /* Install one 4KiB user leaf. Caller consumed a frame ref as PG_SOFT_OWNED
  * (frame_release the PA if this returns non-zero). */
 int mm_map_user_page(mm_t *mm, uint64_t va, uint64_t pa, uint64_t flags);
+/* Frame-backed private mappings outside the low identity window. */
+int mm_sparse_fault(mm_t *mm, uint64_t va, int prot, uint64_t error);
+void mm_sparse_update(mm_t *mm, uint64_t start, uint64_t end, int prot);
 
 /*
  * Switch to swapper CR3 for identity VA==PA of RAM/heap/PMM. Userspace munmap

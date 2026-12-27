@@ -100,7 +100,7 @@ void *pmm_alloc_page(void)
         release_irqrestore(&pmm_lock, irqf);
         if (!oom_once) {
             oom_once = 1;
-            kprintf("pmm: out of pages (managed %llu MiB) -- user mmap/fork/xz will ENOMEM\n",
+            kprintf("pmm: low physical pool exhausted (managed %llu MiB)\n",
                     (unsigned long long)((total * (size_t)PAGE_SIZE_4K) / (1024ull * 1024ull)));
         }
         return NULL;

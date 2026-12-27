@@ -1,13 +1,17 @@
 RandomPlacement
 DecorateTransients
 TitleFont "fixed"
+MenuFont "fixed"
+ResizeFont "fixed"
+IconFont "fixed"
+IconManagerFont "fixed"
 BorderWidth 2
 Color {
     DefaultForeground "black"
     DefaultBackground "white"
     TitleForeground "white"
-    TitleBackground "#008080"
-    BorderColor "#006060"
+    TitleBackground "#004289"
+    BorderColor "#0008a0"
 }
 
 Function "move-or-raise" { f.move f.deltastop f.raise }

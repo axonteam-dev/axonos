@@ -88,7 +88,7 @@ ASCII_PF2_SRC := $(firstword $(wildcard /usr/share/grub/ascii.pf2 /boot/grub/fon
 SYS_CA_PEM := $(BUILD_DIR)/certs/axonos-system-ca.pem
 SYS_CA_BLOB_OBJ := $(BUILD_DIR)/certs/axonos-system-ca.blob.o
 
-.PHONY: all kernel iso glibc-iso autofs4-module clean run run-serial run-uefi for-production config menuconfig olddefconfig oldconfig archive test test-build test-boot FORCE
+.PHONY: all kernel iso initrd glibc-iso autofs4-module clean run run-serial run-uefi for-production config menuconfig olddefconfig oldconfig archive test test-build test-boot FORCE
 
 all: iso
 
@@ -184,9 +184,9 @@ $(SIZE_OPTIMIZED_OBJS): $(BUILD_DIR)/%.c.o: %.c $(AUTOCONF_H) makefile
 	@echo "CC [Os]		$<"
 	@$(CC) $(CFLAGS) -Os -c -o $@ $<
 
-# Every cold executable/DSO page from the gzip initfs reaches tinfl.
-# Optimize the decoder, not context-switch/IRQ code or the audited bootstrap.
-$(BUILD_DIR)/fs/virt/zlib_inflate.c.o: fs/virt/zlib_inflate.c $(AUTOCONF_H) makefile
+# Cold DSO faults run both the VMA lookup and the gzip decoder.
+LOADER_HOT_OBJS := $(BUILD_DIR)/fs/virt/zlib_inflate.c.o $(BUILD_DIR)/mm/user_vma.c.o
+$(LOADER_HOT_OBJS): $(BUILD_DIR)/%.c.o: %.c $(AUTOCONF_H) makefile
 	@mkdir -p $(dir $@)
 	@echo "CC [O2]		$<"
 	@$(CC) $(CFLAGS) -O2 -c -o $@ $<
@@ -339,10 +339,15 @@ $(GRUB_DIR):
 
 
 
-# Debian/glibc + systemd is the default image. The source initfs stays untouched.
+# ISO packaging never rebuilds the existing initrd.
 iso: kernel
-	@echo "ISO: checking initfs cache; repacking on a cache miss may take several minutes"
-	@tools/build-glibc-iso.sh $(ISO_IMAGE) $(LINUX_IMAGE)
+	@python3 tools/assemble-iso.py "$(ISO_DIR)" "$(LINUX_IMAGE)" "$(ISO_IMAGE)"
+
+# The first run populates INITRD_ROOT from the existing archive; later runs
+# pack that directory, so edits persist and are never silently discarded.
+INITRD_ROOT ?= $(BUILD_DIR)/initrd-root
+initrd:
+	@tools/build-initrd.sh "$(ISO_BOOT)/initfs.sfs" "$(INITRD_ROOT)"
 
 glibc-iso: iso
 

@@ -51,9 +51,59 @@
 #ifndef EXDEV
 #define EXDEV 18
 #endif
+#ifndef ENOSPC
+#define ENOSPC 28
+#endif
 
 #define RAMFS_DATA_CHUNK_SIZE 4096u
 #define RAMFS_CHUNKIFY_THRESHOLD (1u * 1024u * 1024u)
+
+static spinlock_t ramfs_storage_lock;
+static uint64_t ramfs_limit_pages; /* Set at live-root mount, before userspace. */
+static uint64_t ramfs_used_pages;
+
+void ramfs_limit_live_storage(void)
+{
+    uint64_t pages = pmm_total_pages() + heap_total_bytes() / RAMFS_DATA_CHUNK_SIZE;
+#if defined(AXON_EXPERIMENTAL_DIRECT_MAP) && AXON_EXPERIMENTAL_DIRECT_MAP
+    pages += ramfs_high_page_total_pages();
+#endif
+    ramfs_limit_pages = pages > 1 ? pages / 2 : 1;
+}
+
+int ramfs_live_storage_blocks(uint64_t *total, uint64_t *free_blocks)
+{
+    unsigned long flags;
+    if (!ramfs_limit_pages)
+        return 0;
+    acquire_irqsave(&ramfs_storage_lock, &flags);
+    *total = ramfs_limit_pages;
+    *free_blocks = ramfs_used_pages < ramfs_limit_pages ?
+                   ramfs_limit_pages - ramfs_used_pages : 0;
+    release_irqrestore(&ramfs_storage_lock, flags);
+    return 1;
+}
+
+static int ramfs_charge_page(void)
+{
+    unsigned long flags;
+    acquire_irqsave(&ramfs_storage_lock, &flags);
+    if (ramfs_limit_pages && ramfs_used_pages >= ramfs_limit_pages) {
+        release_irqrestore(&ramfs_storage_lock, flags);
+        return -ENOSPC;
+    }
+    ramfs_used_pages++;
+    release_irqrestore(&ramfs_storage_lock, flags);
+    return 0;
+}
+
+static void ramfs_uncharge_page(void)
+{
+    unsigned long flags;
+    acquire_irqsave(&ramfs_storage_lock, &flags);
+    ramfs_used_pages--;
+    release_irqrestore(&ramfs_storage_lock, flags);
+}
 
 struct ramfs_data_chunk {
     size_t index;
@@ -524,6 +574,9 @@ static void ramfs_inode_changed(struct ramfs_node *n)
 
 static int ramfs_chunk_alloc_data(struct ramfs_data_chunk *chunk)
 {
+    int rc = ramfs_charge_page();
+    if (rc)
+        return rc;
 #if defined(AXON_EXPERIMENTAL_DIRECT_MAP) && AXON_EXPERIMENTAL_DIRECT_MAP
     /* Experimental only: preserve the PA/VA/generation handle so freeing
      * never passes a high direct-map pointer to the identity-mapped PMM. */
@@ -543,8 +596,10 @@ static int ramfs_chunk_alloc_data(struct ramfs_data_chunk *chunk)
         chunk->data = (char *)kmalloc(RAMFS_DATA_CHUNK_SIZE);
         chunk->from_pmm = 0;
     }
-    if (!chunk->data)
+    if (!chunk->data) {
+        ramfs_uncharge_page();
         return -ENOMEM;
+    }
     memset(chunk->data, 0, RAMFS_DATA_CHUNK_SIZE);
     return 0;
 }
@@ -563,6 +618,7 @@ static void ramfs_chunk_list_free(struct ramfs_data_chunk *chunk)
                 pmm_free_page(chunk->data);
             else
                 kfree(chunk->data);
+            ramfs_uncharge_page();
         }
         kfree(chunk);
         chunk = next;
@@ -587,11 +643,10 @@ static struct ramfs_data_chunk *ramfs_chunk_find(struct ramfs_node *n, size_t in
     return NULL;
 }
 
-static struct ramfs_data_chunk *ramfs_chunk_get(struct ramfs_node *n, size_t index)
+static struct ramfs_data_chunk *ramfs_chunk_get(struct ramfs_node *n, size_t index,
+                                               int *error)
 {
     struct ramfs_data_chunk *prev = NULL, *chunk;
-    if (!n)
-        return NULL;
     if (n->chunks_tail && index >= n->chunks_tail->index) {
         if (index == n->chunks_tail->index)
             return n->chunks_tail;
@@ -605,10 +660,13 @@ static struct ramfs_data_chunk *ramfs_chunk_get(struct ramfs_node *n, size_t ind
         return chunk;
 
     struct ramfs_data_chunk *created = (struct ramfs_data_chunk *)kmalloc(sizeof(*created));
-    if (!created)
+    if (!created) {
+        *error = -ENOMEM;
         return NULL;
+    }
     memset(created, 0, sizeof(*created));
-    if (ramfs_chunk_alloc_data(created) != 0) {
+    *error = ramfs_chunk_alloc_data(created);
+    if (*error) {
         kfree(created);
         return NULL;
     }
@@ -662,6 +720,7 @@ static ssize_t ramfs_chunked_write_locked(struct ramfs_node *n, const void *buf,
     size_t done = 0;
     if (!n || !n->chunked || (!buf && size != 0))
         return -EINVAL;
+    int error = 0;
     while (done < size) {
         size_t pos = offset + done;
         size_t index = pos / RAMFS_DATA_CHUNK_SIZE;
@@ -669,7 +728,7 @@ static ssize_t ramfs_chunked_write_locked(struct ramfs_node *n, const void *buf,
         size_t amount = RAMFS_DATA_CHUNK_SIZE - in_chunk;
         if (amount > size - done)
             amount = size - done;
-        struct ramfs_data_chunk *chunk = ramfs_chunk_get(n, index);
+        struct ramfs_data_chunk *chunk = ramfs_chunk_get(n, index, &error);
         if (!chunk)
             break;
         memcpy(chunk->data + in_chunk, (const char *)buf + done, amount);
@@ -677,7 +736,7 @@ static ssize_t ramfs_chunked_write_locked(struct ramfs_node *n, const void *buf,
     }
     if (done && offset + done > n->size)
         n->size = offset + done;
-    return done ? (ssize_t)done : (size ? -ENOMEM : 0);
+    return done ? (ssize_t)done : error;
 }
 
 /* Convert a contiguous or initfs-borrowed file to independently allocated
@@ -687,6 +746,7 @@ static int ramfs_chunkify_locked(struct ramfs_node *n)
 {
     struct ramfs_data_chunk *head = NULL, *tail = NULL;
     size_t copy_len;
+    int error = -ENOMEM;
 
     if (!n || n->is_dir)
         return -1;
@@ -705,7 +765,9 @@ static int ramfs_chunkify_locked(struct ramfs_node *n)
         if (!chunk)
             goto fail;
         memset(chunk, 0, sizeof(*chunk));
-        if (ramfs_chunk_alloc_data(chunk) != 0) {
+        int rc = ramfs_chunk_alloc_data(chunk);
+        if (rc) {
+            error = rc;
             kfree(chunk);
             goto fail;
         }
@@ -732,7 +794,7 @@ static int ramfs_chunkify_locked(struct ramfs_node *n)
 
 fail:
     ramfs_chunk_list_free(head);
-    return -ENOMEM;
+    return error;
 }
 
 static void ramfs_free_data_owned(struct ramfs_node *n) {
@@ -806,7 +868,7 @@ static int ramfs_materialize_node_locked(struct ramfs_node *n) {
         n->capacity = 0;
         return 0;
     }
-    if (n->size > RAMFS_CHUNKIFY_THRESHOLD)
+    if (ramfs_limit_pages || n->size > RAMFS_CHUNKIFY_THRESHOLD)
         return ramfs_chunkify_locked(n);
     char *copy = (char *)kmalloc(n->size);
     if (!copy)
@@ -1514,9 +1576,10 @@ int ramfs_ftruncate(struct fs_file *file, off_t length) {
     if (newsize < n->size) {
         /* Materializing borrowed data can itself convert it to pages.
          * Decide how to truncate only after that conversion. */
-        if (!n->chunked && ramfs_ensure_heap_data_locked(n) != 0) {
+        int rc = n->chunked ? 0 : ramfs_ensure_heap_data_locked(n);
+        if (rc) {
             release(&n->io_lock);
-            return -12;
+            return rc;
         }
         if (n->chunked) {
             size_t keep_index = newsize / RAMFS_DATA_CHUNK_SIZE;
@@ -1615,15 +1678,18 @@ static ssize_t ramfs_write(struct fs_file *file, const void *buf, size_t size, s
      * an ordinary spinlock still serializes this transaction safely.
      */
     acquire(&n->io_lock);
-    if (ramfs_ensure_heap_data_locked(n) != 0) {
-        release(&n->io_lock);
-        return -ENOMEM;
-    }
     size_t write_end = offset + size;
+    int rc = ramfs_limit_pages ? ramfs_chunkify_locked(n) :
+             ramfs_ensure_heap_data_locked(n);
+    if (rc) {
+        release(&n->io_lock);
+        return rc;
+    }
     if (n->chunked || write_end > RAMFS_CHUNKIFY_THRESHOLD) {
-        if (!n->chunked && ramfs_chunkify_locked(n) != 0) {
+        rc = ramfs_chunkify_locked(n);
+        if (rc) {
             release(&n->io_lock);
-            return -ENOMEM;
+            return rc;
         }
         ssize_t result = ramfs_chunked_write_locked(n, buf, size, offset);
         if (result > 0) {

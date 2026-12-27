@@ -23247,23 +23247,21 @@ kfree(path);
                             poll_in_waiters_add_file(&inw, f, cur_tid);
                     }
                 }
-                if (poll_in_waiters_any(&inw)) {
+                if (poll_in_waiters_any(&inw) && elapsed < timeout) {
                     int remain = timeout - elapsed;
-                    if (remain > 0) {
-                        uint64_t t0 = pit_get_time_ms();
-                        thread_block_with_timeout(cur_tid, (uint32_t)remain);
-                        thread_yield(); /* must yield so keyboard ISR can run and unblock */
-                        elapsed += (int)(pit_get_time_ms() - t0);
-                        if (elapsed >= timeout) {
-                            poll_in_waiters_remove(&inw, cur_tid);
-                            if (copy_to_user_safe((void*)ufds, kbuf, bytes) != 0) { kfree(kbuf); return ret_err(EFAULT); }
-                            kfree(kbuf);
-                            return 0; /* timeout expired */
-                        }
-                    }
+                    /* Only terminal input can wake this waiter directly.
+                     * A socket or pipe in the same set must be checked before
+                     * the application's (possibly very long) timer expires. */
+                    if (inw.n_tty + inw.n_pty < nfds && remain > 10)
+                        remain = 10;
+                    if (poll_first_entry) { poll_t_start = pit_get_time_ms(); poll_first_entry = 0; }
+                    thread_block_with_timeout(cur_tid, (uint32_t)remain);
+                    thread_yield();
+                    elapsed = (int)(pit_get_time_ms() - poll_t_start);
                     poll_in_waiters_remove(&inw, cur_tid);
                     goto auto_check;
                 }
+                poll_in_waiters_remove(&inw, cur_tid);
                 int step_ms = has_net_socket ? 10 : 2;
                 if (poll_first_entry) { poll_t_start = pit_get_time_ms(); poll_first_entry = 0; }
                 while (elapsed < timeout) {
